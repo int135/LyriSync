@@ -2297,6 +2297,7 @@ kbd { color: var(--muted); background: #151515; }
   --lyric-base: #8d8d89;
   --lyric-sung: #a9e0d6;
   --picture-opacity: .28;
+  --lyric-font-scale: .85;
 }
 .custom-background {
   display: block;
@@ -2564,3 +2565,82 @@ body:not(.is-bilingual) .lyric-reading .word-meta.romanization-only {
 .window-control[aria-pressed="true"] { color: var(--cyan); background: #19211e; border-color: #42584f; }
 .window-control.window-close:hover { color: #fff; background: #b73339; border-color: #b73339; }
 @media (max-width: 760px) { .window-controls { gap: 0; margin-left: 2px; padding-left: 3px; } .window-control { width: 27px; } }
+
+/* Two-line lyric window. Current and next rows use the same token layout and
+   type scale; only the outgoing row is rendered transiently during a slide. */
+.lyric-reading { position: relative; }
+.lyric-rows {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  flex: 0 0 auto;
+  overflow: hidden;
+}
+.lyric-rows > .active-line-wrap {
+  flex: 0 0 auto;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.next-line-wrap { pointer-events: none; }
+.queued-line .word-token {
+  cursor: default;
+  pointer-events: none;
+  transition: none;
+}
+.queued-line .word-token:hover {
+  transform: none;
+  filter: none;
+}
+.lyric-reading.is-browsing > .lyric-rows { display: none !important; }
+
+/* User-adjustable lyric type scale. Both visible rows inherit the same variable,
+   so the current and next sentence never differ in size. */
+.lyric-reading .active-line .word-row {
+  font-size: calc(clamp(30px, 3.5vw, 49px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-line.compact .word-row {
+  font-size: calc(clamp(22px, 2.45vw, 33px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-line .token-punct {
+  font-size: calc(clamp(26px, 3vw, 40px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-line.compact .token-punct {
+  font-size: calc(clamp(21px, 2.3vw, 30px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-line.is-zh .token-punct {
+  font-size: calc(clamp(26px, 3vw, 41px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-line .word-meta {
+  margin-top: calc(9px * var(--lyric-font-scale, .85));
+}
+.lyric-reading .word-meta {
+  font-size: calc(clamp(13px, 1.45vw, 17px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .word-meta .aligned-romanization {
+  font-size: calc(clamp(13px, 1.5vw, 18px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .word-meta .link-tag {
+  font-size: calc(11.5px * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-secondary {
+  margin-top: calc(9px * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-secondary .secondary-text {
+  font-size: calc(clamp(18px, 1.9vw, 24px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-line.is-en .word-token {
+  margin-right: calc(16px * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-line.is-en.compact .word-token {
+  margin-right: calc(12px * var(--lyric-font-scale, .85));
+}
+body.is-bilingual .lyric-reading .active-line.is-zh .word-token.has-aligned-romanization {
+  margin-right: calc(clamp(9px, .95vw, 15px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading .active-line {
+  row-gap: calc(21px * var(--lyric-font-scale, .85));
+}
+.appearance-sample {
+  font-size: calc(17px * var(--lyric-font-scale, .85));
+}

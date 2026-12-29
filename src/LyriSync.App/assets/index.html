@@ -89,17 +89,20 @@
           </div>
 
           <div class="lyric-reading">
-          <div class="line-preview preview-prev" id="prev-line"></div>
-          <div class="active-line-wrap">
-            <div id="active-line" class="active-line" aria-live="polite"></div>
-            <div id="empty-state" class="empty-state">
-              <div class="empty-icon" id="empty-icon"></div>
-              <div class="empty-title" id="empty-title">等待 QQ 音乐播放</div>
-              <div class="empty-sub" id="empty-sub">打开 QQ 音乐播放一首歌，我会自动同步并显示逐词歌词。</div>
-              <button id="empty-retry" class="btn-primary hidden" type="button">重新提取</button>
+            <div id="lyric-rows" class="lyric-rows">
+              <div class="active-line-wrap" id="current-line-row">
+                <div id="active-line" class="active-line" aria-live="polite"></div>
+                <div id="empty-state" class="empty-state">
+                  <div class="empty-icon" id="empty-icon"></div>
+                  <div class="empty-title" id="empty-title">等待 QQ 音乐播放</div>
+                  <div class="empty-sub" id="empty-sub">打开 QQ 音乐播放一首歌，我会自动同步并显示逐词歌词。</div>
+                  <button id="empty-retry" class="btn-primary hidden" type="button">重新提取</button>
+                </div>
+              </div>
+              <div class="active-line-wrap next-line-wrap hidden" id="next-line-row">
+                <div id="next-line" class="active-line queued-line" aria-hidden="true"></div>
+              </div>
             </div>
-          </div>
-          <div class="line-preview preview-next" id="next-line"></div>
           </div>
 
           <div id="countdown" class="countdown hidden" role="status" aria-live="assertive">
@@ -240,6 +243,14 @@
         <div class="appearance-sample" aria-label="颜色预览"><strong>已经唱过</strong> · 等待下一句</div>
         <div class="appearance-actions">
           <button id="reset-colors" class="btn-ghost" type="button">恢复默认颜色</button>
+        </div>
+        <div class="background-opacity-row">
+          <label for="lyric-font-scale">歌词字号</label>
+          <input id="lyric-font-scale" type="range" min="70" max="120" step="1" value="85">
+          <output id="lyric-font-scale-label" for="lyric-font-scale">85%</output>
+        </div>
+        <div class="appearance-actions">
+          <button id="reset-font-scale" class="btn-ghost" type="button">恢复默认字号</button>
         </div>
         <div class="background-opacity-row">
           <label for="picture-opacity">背景图片不透明度</label>

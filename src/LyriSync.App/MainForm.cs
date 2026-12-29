@@ -14,7 +14,7 @@ internal sealed class MainForm : Form
     private const int WmHotkey = 0x0312;
     private const int HotkeyPrevId = 0x4C50;
     private const int HotkeyNextId = 0x4C51;
-    private const string AppVersion = "1.0.3";
+    private const string AppVersion = "1.0.4";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {

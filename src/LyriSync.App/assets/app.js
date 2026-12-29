@@ -42,10 +42,11 @@
     pauseBadgeSeconds: $('#pause-badge-seconds'),
     scriptBadge: $('#script-badge'),
     variantBadge: $('#variant-badge'),
-    prevLine: $('#prev-line'),
     nextLine: $('#next-line'),
+    nextLineRow: $('#next-line-row'),
     activeLineWrap: $('.lyric-reading'),
     activeLinePanel: $('.active-line-wrap'),
+    lyricRows: $('#lyric-rows'),
     activeLine: $('#active-line'),
     emptyState: $('#empty-state'),
     emptyIcon: $('#empty-icon'),
@@ -66,6 +67,9 @@
     baseColor: $('#lyric-base-color'),
     sungColor: $('#lyric-sung-color'),
     resetColors: $('#reset-colors'),
+    lyricFontScale: $('#lyric-font-scale'),
+    lyricFontScaleLabel: $('#lyric-font-scale-label'),
+    resetFontScale: $('#reset-font-scale'),
     pictureFile: $('#picture-file'),
     choosePicture: $('#choose-picture'),
     clearPicture: $('#clear-picture'),
@@ -179,7 +183,7 @@
 
   // UI preferences use their own local namespace. No host/media messages.
   const appearanceKey = 'lyrisync.ui.appearance.v1';
-  const appearanceDefaults = { base: '#8d8d89', sung: '#a9e0d6', opacity: 28 };
+  const appearanceDefaults = { base: '#8d8d89', sung: '#a9e0d6', opacity: 28, fontScale: 0.85 };
   let appearance = { ...appearanceDefaults };
   let pictureUrl = null;
   let pictureRevision = 0;
@@ -196,6 +200,9 @@
       if (typeof saved.opacity === 'number' && Number.isFinite(saved.opacity)) {
         appearance.opacity = Math.round(clamp(saved.opacity, 0, 100));
       }
+      if (typeof saved.fontScale === 'number' && Number.isFinite(saved.fontScale)) {
+        appearance.fontScale = Math.round(clamp(saved.fontScale, 0.7, 1.2) * 100) / 100;
+      }
     } catch { /* Storage is optional. */ }
   }
 
@@ -209,10 +216,13 @@
     style.setProperty('--lyric-base', appearance.base);
     style.setProperty('--lyric-sung', appearance.sung);
     style.setProperty('--picture-opacity', String(appearance.opacity / 100));
+    style.setProperty('--lyric-font-scale', String(appearance.fontScale));
     dom.baseColor.value = appearance.base;
     dom.sungColor.value = appearance.sung;
     dom.pictureOpacity.value = String(appearance.opacity);
     setText(dom.pictureOpacityLabel, appearance.opacity + '%');
+    dom.lyricFontScale.value = String(Math.round(appearance.fontScale * 100));
+    setText(dom.lyricFontScaleLabel, Math.round(appearance.fontScale * 100) + '%');
   }
 
   function openPictureDb() {
@@ -453,36 +463,19 @@
 
   // ------------------------------------------------------------------ empty state
 
-  function hidePreviews() {
-    dom.prevLine.classList.add('hidden');
-    dom.nextLine.classList.add('hidden');
+  function hideNextRow() {
+    dom.nextLineRow.classList.add('hidden');
+    dom.nextLine.replaceChildren();
+    dom.nextLine.className = 'active-line queued-line';
   }
 
-  function renderPeek(element, label, sentence) {
+  function renderQueuedSentence(sentence, compact = null) {
     if (!sentence) {
-      element.classList.add('hidden');
-      element.replaceChildren();
+      hideNextRow();
       return;
     }
-    element.classList.remove('hidden');
-    const labelEl = document.createElement('span');
-    labelEl.className = 'peek-label';
-    labelEl.textContent = label;
-    const textEl = document.createElement('span');
-    textEl.className = 'peek-text';
-    textEl.textContent = sentence.plainText;
-
-    const stack = document.createElement('span');
-    stack.className = 'peek-stack';
-    stack.appendChild(textEl);
-    if (sentence.secondaryText) {
-      const secondary = document.createElement('span');
-      secondary.className = 'peek-secondary';
-      secondary.textContent = sentence.secondaryText;
-      stack.appendChild(secondary);
-    }
-    element.replaceChildren(labelEl, stack);
-
+    dom.nextLineRow.classList.remove('hidden');
+    renderSentenceLine(dom.nextLine, sentence, { interactive: false, compact });
   }
 
   function showEmptyState(kind) {
@@ -541,10 +534,10 @@
     renderedLyric = { trackKey: '', index: -1 };
   }
 
-  function rowCenter(element) {
+  function rowMetrics(element) {
     if (!element || element.classList.contains('hidden')) return null;
     const rect = element.getBoundingClientRect();
-    return rect.height > 0 ? rect.top + rect.height / 2 : null;
+    return rect.height > 0 ? { center: rect.top + rect.height / 2, height: rect.height } : null;
   }
 
   function captureRowMotion(active) {
@@ -552,34 +545,71 @@
     cancelRowMotion();
     const direction = active - renderedLyric.index;
     if (busy || reduceMotion() || renderedLyric.trackKey !== state.trackKey ||
-        renderedLyric.index < 0 || Math.abs(direction) !== 1) return null;
+        renderedLyric.index < 0 || Math.abs(direction) !== 1 || state.loopReplayPending) return null;
 
-    const before = [
-      rowCenter(dom.prevLine),
-      rowCenter(dom.activeLinePanel),
-      rowCenter(dom.nextLine),
-    ];
-    return { before, direction };
+    const current = rowMetrics(dom.activeLinePanel);
+    const next = rowMetrics(dom.nextLineRow);
+    if (!current || (direction > 0 && !next)) return null;
+
+    return { direction, current, next, gap: 8 };
   }
 
   function animateRows(snapshot, active) {
     renderedLyric = { trackKey: state.trackKey, index: active };
-    if (!snapshot) return;
+    if (!snapshot || active < 0) return;
 
-    const elements = [dom.prevLine, dom.activeLinePanel, dom.nextLine];
-    elements.forEach((element, index) => {
-      const after = rowCenter(element);
-      if (after === null) return;
-      const oldIndex = index + snapshot.direction;
-      const origin = oldIndex >= 0 && oldIndex < snapshot.before.length ? snapshot.before[oldIndex] : null;
-      const delta = origin === null ? snapshot.direction * 32 : clamp(origin - after, -240, 240);
-      const alpha = origin === null ? 0 : index === 1 ? 0.55 : 0.77;
-      const animation = element.animate([
-        { transform: 'translateY(' + delta + 'px)', opacity: alpha },
-        { transform: 'translateY(0)', opacity: 1 },
-      ], { duration: 290, easing: 'cubic-bezier(0.22, 0.76, 0.25, 1)', fill: 'none' });
-      rowMotion.push(animation);
-    });
+    const current = rowMetrics(dom.activeLinePanel);
+    const next = rowMetrics(dom.nextLineRow);
+    if (!current) return;
+
+    const duration = 320;
+    const easing = 'cubic-bezier(0.22, 0.76, 0.25, 1)';
+    const motion = [];
+
+    if (snapshot.direction > 0) {
+      if (snapshot.next) {
+        const delta = snapshot.next.center - current.center;
+        if (Math.abs(delta) > 0.5) {
+          motion.push(dom.activeLinePanel.animate([
+            { transform: `translateY(${delta}px)` },
+            { transform: 'translateY(0)' },
+          ], { duration, easing, fill: 'both' }));
+        }
+      }
+      if (next) {
+        const pitch = snapshot.next && snapshot.current
+          ? snapshot.next.center - snapshot.current.center
+          : snapshot.current.height + snapshot.gap;
+        const startCenter = (snapshot.next ? snapshot.next.center : next.center) + pitch;
+        const delta = startCenter - next.center;
+        if (Math.abs(delta) > 0.5) {
+          motion.push(dom.nextLineRow.animate([
+            { transform: `translateY(${delta}px)` },
+            { transform: 'translateY(0)' },
+          ], { duration, easing, fill: 'both' }));
+        }
+      }
+    } else {
+      const startCenter = snapshot.current.center - (snapshot.current.height + snapshot.gap);
+      const delta = startCenter - current.center;
+      if (Math.abs(delta) > 0.5) {
+        motion.push(dom.activeLinePanel.animate([
+          { transform: `translateY(${delta}px)` },
+          { transform: 'translateY(0)' },
+        ], { duration, easing, fill: 'both' }));
+      }
+      if (next) {
+        const delta = snapshot.current.center - next.center;
+        if (Math.abs(delta) > 0.5) {
+          motion.push(dom.nextLineRow.animate([
+            { transform: `translateY(${delta}px)` },
+            { transform: 'translateY(0)' },
+          ], { duration, easing, fill: 'both' }));
+        }
+      }
+    }
+
+    rowMotion.push(...motion);
   }
 
   // ------------------------------------------------------------------ lyric rendering
@@ -613,13 +643,11 @@
     placeholder.textContent = '载入逐词歌词后，这里会显示每个词的时刻与时长。';
     dom.wordTimeline.appendChild(placeholder);
     dom.lineCounter.textContent = '— / —';
-    dom.prevLine.classList.add('hidden');
-    dom.nextLine.classList.add('hidden');
     dom.loopBadge.classList.add('hidden');
     dom.pauseBadge.classList.add('hidden');
     dom.scriptBadge.classList.add('hidden');
     dom.variantBadge.classList.add('hidden');
-    hidePreviews();
+    hideNextRow();
   }
 
   function syncBilingualClass() {
@@ -642,14 +670,13 @@
 
       showEmptyState(kind);
       if (kind === 'prelude') {
-        renderPeek(dom.prevLine, '上一句', null);
-        renderPeek(dom.nextLine, '下一句', lyrics.sentences[0]);
+        renderQueuedSentence(lyrics.sentences[0]);
         dom.lineCounter.textContent = `-- / ${String(lyrics.sentences.length).padStart(2, '0')}`;
         dom.scriptBadge.classList.remove('hidden');
         dom.scriptBadge.textContent = '前奏';
         dom.variantBadge.classList.add('hidden');
       } else {
-        hidePreviews();
+        hideNextRow();
         dom.lineCounter.textContent = ready ? `-- / ${String(lyrics.sentences.length).padStart(2, '0')}` : '— / —';
         dom.scriptBadge.classList.add('hidden');
         dom.variantBadge.classList.add('hidden');
@@ -677,10 +704,12 @@
       emptyKind = null;
       dom.emptyState.classList.add('hidden');
       dom.activeLine.classList.remove('hidden');
-      renderActiveSentence(sentence);
+      const nextSentence = active + 1 < lyrics.sentences.length ? lyrics.sentences[active + 1] : null;
+      const rowCompact = sentenceRequiresCompact(sentence) ||
+        (nextSentence ? sentenceRequiresCompact(nextSentence) : false);
+      renderActiveSentence(sentence, rowCompact);
       renderTimeline(sentence);
-      renderPeek(dom.prevLine, '上一句', active > 0 ? lyrics.sentences[active - 1] : null);
-      renderPeek(dom.nextLine, '下一句', active + 1 < lyrics.sentences.length ? lyrics.sentences[active + 1] : null);
+      renderQueuedSentence(nextSentence, rowCompact);
       dom.lineCounter.textContent = `${String(active + 1).padStart(2, '0')} / ${String(lyrics.sentences.length).padStart(2, '0')}`;
       dom.scriptBadge.classList.remove('hidden');
       dom.scriptBadge.textContent = sentence.script === 'zh'
@@ -723,32 +752,37 @@
     return indexed.size === words.length ? indexed : null;
   }
 
-  function renderActiveSentence(sentence) {
-    const line = dom.activeLine;
+  function sentenceRequiresCompact(sentence) {
+    const words = sentence.tokens.filter((token) => token.kind === 'word');
+    return words.length > 14 || sentence.plainText.length > 62;
+  }
+
+  function renderSentenceLine(line, sentence, { interactive = false, wordMap = null, compact = null } = {}) {
     line.replaceChildren();
-    wordEls.clear();
     const words = sentence.tokens.filter((token) => token.kind === 'word');
     const romanization = getAlignedRomanization(sentence, words);
-    line.className = `active-line ${sentence.script === 'zh' ? 'is-zh' : 'is-en'}`;
-    if (words.length > 14 || sentence.plainText.length > 62) line.classList.add('compact');
+    line.className = `active-line ${sentence.script === 'zh' ? 'is-zh' : 'is-en'}${interactive ? '' : ' queued-line'}`;
+    if (compact === null ? sentenceRequiresCompact(sentence) : compact) line.classList.add('compact');
 
     for (const token of sentence.tokens) {
       if (token.kind === 'space') continue;
       if (token.kind === 'word') {
-        const button = document.createElement('button');
-        button.type = 'button';
+        const button = document.createElement(interactive ? 'button' : 'span');
+        if (interactive) button.type = 'button';
         button.className = 'word-token future';
         if (token.ipa) button.classList.add('latin-token');
         const alignedRomanization = romanization ? romanization.get(token.index) : null;
         if (alignedRomanization) button.classList.add('has-aligned-romanization');
         button.dataset.token = String(token.index);
         button.style.setProperty('--p', '0%');
-        const hintParts = [token.text];
-        if (token.ipa) hintParts.push(`/${token.ipa}/`);
-        if (token.weakIpa) hintParts.push(`弱读 /${token.weakIpa}/`);
-        if (token.linkToNext) hintParts.push(token.linkHint || '与下一个词连读');
-        button.title = hintParts.join(' · ');
-        button.setAttribute('aria-label', `${token.text}，${hintParts.slice(1).join('，') || '点击跳转到这个词'}`);
+        if (interactive) {
+          const hintParts = [token.text];
+          if (token.ipa) hintParts.push(`/${token.ipa}/`);
+          if (token.weakIpa) hintParts.push(`弱读 /${token.weakIpa}/`);
+          if (token.linkToNext) hintParts.push(token.linkHint || '与下一个词连读');
+          button.title = hintParts.join(' · ');
+          button.setAttribute('aria-label', `${token.text}，${hintParts.slice(1).join('，') || '点击跳转到这个词'}`);
+        }
 
         const row = document.createElement('span');
         row.className = 'word-row';
@@ -797,13 +831,15 @@
           button.appendChild(meta);
         }
 
-        button.addEventListener('click', () => {
-          if (state.activeSentence >= 0) {
-            send({ type: 'seekWord', sentenceIndex: state.activeSentence, tokenIndex: token.index });
-          }
-        });
+        if (interactive) {
+          button.addEventListener('click', () => {
+            if (state.activeSentence >= 0) {
+              send({ type: 'seekWord', sentenceIndex: state.activeSentence, tokenIndex: token.index });
+            }
+          });
+        }
         line.appendChild(button);
-        wordEls.set(token.index, button);
+        if (wordMap) wordMap.set(token.index, button);
       } else {
         const punct = document.createElement('span');
         punct.className = 'token-punct';
@@ -830,6 +866,11 @@
       secondary.appendChild(text);
       line.appendChild(secondary);
     }
+  }
+
+  function renderActiveSentence(sentence, compact = null) {
+    wordEls.clear();
+    renderSentenceLine(dom.activeLine, sentence, { interactive: true, wordMap: wordEls, compact });
   }
 
   function renderTimeline(sentence) {
@@ -2063,6 +2104,16 @@
       applyAppearance();
     });
     dom.pictureOpacity.addEventListener('change', saveAppearance);
+    dom.lyricFontScale.addEventListener('input', () => {
+      appearance.fontScale = Number(dom.lyricFontScale.value) / 100;
+      applyAppearance();
+    });
+    dom.lyricFontScale.addEventListener('change', saveAppearance);
+    dom.resetFontScale.addEventListener('click', () => {
+      appearance.fontScale = appearanceDefaults.fontScale;
+      applyAppearance();
+      saveAppearance();
+    });
     dom.choosePicture.addEventListener('click', () => dom.pictureFile.click());
     dom.pictureFile.addEventListener('change', choosePicture);
     dom.clearPicture.addEventListener('click', clearPicture);
