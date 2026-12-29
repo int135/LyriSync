@@ -1,0 +1,50 @@
+# Build output
+**/bin/
+**/obj/
+TestResults/
+*.trx
+
+# Generated release artifacts
+dist/
+
+# IDE and user files
+.vs/
+.idea/
+*.user
+*.suo
+
+# Research clones and transient captures
+research/reference/
+research/screenshots/*.tmp
+*.debug.log
+
+# Local research and captured QA materials
+/research/
+/tests/LyriSync.Tests/Fixtures/
+/docs/qa/
+/docs/images/
+
+# Local configuration, credentials and private material
+.env
+.env.*
+.envrc
+settings.json
+settings.local.json
+appsettings.Local.json
+credentials.json
+secrets.json
+*.secret
+*.key
+*.pem
+*.pfx
+*.p12
+*.jks
+*.keystore
+*.crt
+*.cer
+*.log
+
+/docs/reverse-engineering.md
+/docs/HANDOVER.md
+*.local.json
+
