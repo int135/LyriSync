@@ -22,7 +22,6 @@ research/screenshots/*.tmp
 /research/
 /tests/LyriSync.Tests/Fixtures/
 /docs/qa/
-/docs/images/
 
 # Local configuration, credentials and private material
 .env
@@ -47,4 +46,3 @@ secrets.json
 /docs/reverse-engineering.md
 /docs/HANDOVER.md
 *.local.json
-

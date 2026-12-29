@@ -1,8 +1,8 @@
 # LyriSync
 
-**QQ 音乐跟唱助手** —— 把 QQ 音乐正在播放的歌曲变成可逐词练习的跟唱界面。
+![LyriSync 跟唱界面演示](docs/images/demo.png)
 
-![LyriSync 英文逐词界面](docs/images/english-annotated.png)
+**QQ 音乐跟唱助手** —— 把 QQ 音乐正在播放的歌曲变成可逐词练习的跟唱界面。
 
 > LyriSync 是独立的本机工具，不是腾讯官方插件。它不向 QQ 音乐安装目录写入任何文件、不注入进程、不需要管理员权限；播放与歌词只通过 Windows 媒体会话、QQ 音乐自带的命令行协议和只读内存扫描来获取。
 
