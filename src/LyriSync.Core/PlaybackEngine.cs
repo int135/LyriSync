@@ -32,6 +32,8 @@ public sealed class EngineView
     public string CountdownMode { get; init; } = "none";
     public long CountdownRemainingMs { get; init; }
     public DateTime CountdownEndsUtc { get; init; }
+    public bool LoopReplayPending { get; init; }
+    public long LoopReplayEpoch { get; init; }
 }
 
 /// <summary>
@@ -52,6 +54,11 @@ public sealed class PlaybackEngine
     private long _suppressBelowMs;
     private DateTime _suppressUntilUtc = DateTime.MinValue;
     private DateTime _cursorLockedUntilUtc = DateTime.MinValue;
+    private bool _loopReplayPending;
+    private long _loopReplayEpoch;
+    private long _loopReplayTargetMs;
+    private long _loopReplayFromMs;
+    private DateTime _loopReplayStartedUtc;
 
     private CountdownKind _countdownKind = CountdownKind.None;
     private DateTime _countdownDeadlineUtc;
@@ -69,6 +76,8 @@ public sealed class PlaybackEngine
     public bool CountdownActive => _countdownKind != CountdownKind.None;
     public int CountdownLoopSentence => _countdownLoopSentence;
     public DateTime CountdownDeadlineUtc => _countdownDeadlineUtc;
+    public bool LoopReplayPending => _loopReplayPending;
+    public long LoopReplayEpoch => _loopReplayEpoch;
 
     public PlaybackEngine(bool autoPauseEnabled = false, double pauseSeconds = 5)
     {
@@ -96,6 +105,7 @@ public sealed class PlaybackEngine
         _prevPositionMs = null;
         CursorSentence = -1;
         ActiveSentence = lyrics is null ? -1 : FindActiveSentence(lyrics, 0);
+        CancelLoopReplay();
         _pendingPositionSeekMs = null;
         _cursorLockedUntilUtc = DateTime.MinValue;
         _suppressUntilUtc = DateTime.MinValue;
@@ -134,6 +144,21 @@ public sealed class PlaybackEngine
 
         var pos = Math.Max(0, snapshot.PositionMs);
         ActiveSentence = FindActiveSentence(Lyrics, pos);
+
+        var replayWasPending = _loopReplayPending;
+        UpdateLoopReplay(pos, nowUtc);
+        if (_loopReplayPending)
+        {
+            _prevPositionMs = pos;
+            return Array.Empty<EngineAction>();
+        }
+        if (replayWasPending)
+        {
+            // Seed the new round at the landed position. The first boundary of the
+            // replay must not be inferred from the old tail's progress.
+            _prevPositionMs = pos;
+            return Array.Empty<EngineAction>();
+        }
 
         if (_pendingPositionSeekMs is long expected)
         {
@@ -213,7 +238,7 @@ public sealed class PlaybackEngine
 
         if (delta > 2500)
         {
-            // Natural playback at 80–100 ms polling never jumps this far. Treat it as an
+            // Natural playback at ~50 ms polling never jumps this far. Treat it as an
             // external seek; don't auto-pause for a boundary the user jumped over.
             _prevPositionMs = pos;
             return Array.Empty<EngineAction>();
@@ -234,6 +259,7 @@ public sealed class PlaybackEngine
 
                 var target = loopLine.StartMs;
                 PrepareForSeek(target, nowUtc);
+                BeginLoopReplay(target, pos, nowUtc);
                 return new[] { new EngineAction(EngineActionKind.Seek, target, PlayAfter: true, Reason: "loop-sentence") };
             }
         }
@@ -269,6 +295,7 @@ public sealed class PlaybackEngine
     public IReadOnlyList<EngineAction> TogglePlay(PlaybackSnapshot snapshot)
     {
         if (!snapshot.Connected) return Array.Empty<EngineAction>();
+        CancelLoopReplay();
         if (CountdownActive)
         {
             CancelCountdown();
@@ -293,6 +320,7 @@ public sealed class PlaybackEngine
         {
             LoopEnabled = false;
             LoopSentence = -1;
+            CancelLoopReplay();
             if (CountdownActive && _countdownKind == CountdownKind.Loop)
             {
                 _countdownKind = CountdownKind.Resume;
@@ -451,6 +479,8 @@ public sealed class PlaybackEngine
             },
             CountdownRemainingMs = (long)Math.Ceiling(remaining),
             CountdownEndsUtc = CountdownActive ? _countdownDeadlineUtc : default,
+            LoopReplayPending = _loopReplayPending,
+            LoopReplayEpoch = _loopReplayEpoch,
         };
     }
 
@@ -497,7 +527,11 @@ public sealed class PlaybackEngine
             loopIdx >= 0 && loopIdx < Lyrics.Sentences.Count)
         {
             var target = Lyrics.Sentences[loopIdx].StartMs;
+            var fromMs = _prevPositionMs is long previous
+                ? Math.Max(target, previous)
+                : Lyrics.Sentences[loopIdx].EndMs;
             PrepareForSeek(target, nowUtc);
+            BeginLoopReplay(target, fromMs, nowUtc);
             return new[] { new EngineAction(EngineActionKind.Seek, target, PlayAfter: true, Reason: "countdown-loop") };
         }
 
@@ -513,12 +547,48 @@ public sealed class PlaybackEngine
 
     private void PrepareForSeek(long targetMs, DateTime nowUtc)
     {
+        CancelLoopReplay();
         _pendingPositionSeekMs = null;
         _fired.Clear();
         _prevPositionMs = null;
         _suppressBelowMs = Math.Max(0, targetMs - 20);
         _suppressUntilUtc = nowUtc.AddSeconds(5);
         _cursorLockedUntilUtc = nowUtc.AddSeconds(1.6);
+    }
+
+    private void BeginLoopReplay(long targetMs, long fromMs, DateTime nowUtc)
+    {
+        _loopReplayPending = true;
+        _loopReplayTargetMs = targetMs;
+        _loopReplayFromMs = fromMs;
+        _loopReplayStartedUtc = nowUtc;
+    }
+
+    private void CancelLoopReplay()
+    {
+        _loopReplayPending = false;
+        _loopReplayTargetMs = 0;
+        _loopReplayFromMs = 0;
+        _loopReplayStartedUtc = default;
+    }
+
+    private void UpdateLoopReplay(long positionMs, DateTime nowUtc)
+    {
+        if (!_loopReplayPending) return;
+
+        var ageMs = (nowUtc - _loopReplayStartedUtc).TotalMilliseconds;
+        var nearTarget = positionMs <= _loopReplayTargetMs + 900 &&
+                         positionMs >= Math.Max(0, _loopReplayTargetMs - 1200);
+        // A backward sample (rather than the old tail merely advancing) is the reliable
+        // signal that the whole-second seek reached the client. Do not require the sample
+        // to be exactly on the target: SMTC can report the new round several hundred ms late.
+        var dropped = positionMs < _loopReplayFromMs - 150 &&
+                      positionMs >= Math.Max(0, _loopReplayTargetMs - 1500);
+        var landed = dropped || (nearTarget && ageMs >= 1500) || ageMs >= 3000;
+        if (!landed) return;
+
+        _loopReplayPending = false;
+        _loopReplayEpoch++;
     }
 
     private void StartCountdown(CountdownKind kind, int loopSentence, DateTime nowUtc)

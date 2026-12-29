@@ -11,10 +11,28 @@ public sealed class PlaybackSnapshot
     public string Album { get; init; } = "";
     public long PositionMs { get; init; }
     public long DurationMs { get; init; }
+    /// <summary>Instant at which PositionMs was valid (capture time after SMTC extrapolation).</summary>
     public DateTime CapturedAtUtc { get; init; }
     public DateTime TimelineUpdatedAtUtc { get; init; }
     public double? PlaybackRate { get; init; }
     public string MediaStatus { get; init; } = "";
+
+    /// <summary>Return a copy whose position is valid at a new reference instant.</summary>
+    public PlaybackSnapshot WithPosition(long positionMs, DateTime capturedAtUtc) => new()
+    {
+        Connected = Connected,
+        IsPlaying = IsPlaying,
+        Status = Status,
+        Title = Title,
+        Artist = Artist,
+        Album = Album,
+        PositionMs = positionMs,
+        DurationMs = DurationMs,
+        CapturedAtUtc = capturedAtUtc,
+        TimelineUpdatedAtUtc = TimelineUpdatedAtUtc,
+        PlaybackRate = PlaybackRate,
+        MediaStatus = MediaStatus,
+    };
 }
 
 public sealed class LyricToken

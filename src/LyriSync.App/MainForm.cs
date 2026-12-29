@@ -14,7 +14,7 @@ internal sealed class MainForm : Form
     private const int WmHotkey = 0x0312;
     private const int HotkeyPrevId = 0x4C50;
     private const int HotkeyNextId = 0x4C51;
-    private const string AppVersion = "1.0.2";
+    private const string AppVersion = "1.0.3";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -779,7 +779,7 @@ internal sealed class MainForm : Form
     private int GetPollDelay()
     {
         if (_engine.CountdownActive) return 55;
-        if (_snapshot.Connected && _snapshot.IsPlaying) return 80;
+        if (_snapshot.Connected && _snapshot.IsPlaying) return 50;
         if (_snapshot.Connected) return 180;
         return 450;
     }
@@ -789,13 +789,27 @@ internal sealed class MainForm : Form
         var now = DateTime.UtcNow;
         HandleTrackChange(now);
 
-        var actions = _engine.Tick(_snapshot, now);
-        await ExecuteActionsAsync(actions, _snapshot, cancellationToken);
+        var present = PresentSnapshot(_snapshot, now);
+        var actions = _engine.Tick(present, now);
+        await ExecuteActionsAsync(actions, present, cancellationToken);
 
         if (_lyricsStatus != "ready" && !_scanInFlight && NeedsLyricsScan(now))
             StartLyricsScan(cancellationToken);
 
         await PushStateAsync(_snapshot, DateTime.UtcNow);
+    }
+
+    /// <summary>
+    /// The monitor loop may run a few milliseconds after the SMTC poll. Advance the
+    /// capture-time estimate to now before using it for boundaries, cursor, and UI state.
+    /// </summary>
+    private static PlaybackSnapshot PresentSnapshot(PlaybackSnapshot snapshot, DateTime now)
+    {
+        if (!snapshot.Connected) return snapshot;
+        var position = PlaybackPositionEstimator.Advance(snapshot, now);
+        return position == snapshot.PositionMs
+            ? snapshot
+            : snapshot.WithPosition(position, now);
     }
 
     private void HandleTrackChange(DateTime now)
@@ -1293,7 +1307,8 @@ internal sealed class MainForm : Form
 
     private Task PushStateAsync(PlaybackSnapshot snapshot, DateTime now)
     {
-        var view = _engine.GetView(snapshot, now);
+        var display = PresentSnapshot(snapshot, now);
+        var view = _engine.GetView(display, now);
         HotkeyBinding prev, next;
         bool topmost;
         bool bilingualEnabled;
@@ -1314,10 +1329,10 @@ internal sealed class MainForm : Form
             title = snapshot.Title,
             artist = snapshot.Artist,
             album = snapshot.Album,
-            positionMs = snapshot.PositionMs,
-            positionCapturedAtUtc = snapshot.CapturedAtUtc,
-            timelineUpdatedAtUtc = snapshot.TimelineUpdatedAtUtc,
-            playbackRate = snapshot.PlaybackRate is double rate && double.IsFinite(rate) && rate > 0 ? (double?)rate : null,
+            positionMs = display.PositionMs,
+            positionCapturedAtUtc = display.CapturedAtUtc,
+            timelineUpdatedAtUtc = display.TimelineUpdatedAtUtc,
+            playbackRate = display.PlaybackRate is double rate && double.IsFinite(rate) && rate > 0 ? (double?)rate : null,
             durationMs = snapshot.DurationMs,
             trackKey = _trackKey,
             lyricsStatus = _lyricsStatus,
@@ -1328,8 +1343,8 @@ internal sealed class MainForm : Form
             totalSentences = _lyrics?.Sentences.Count ?? 0,
             activeSentence = view.ActiveSentence,
             cursorSentence = view.CursorSentence,
-            loopReplayPending = false,
-            loopReplayEpoch = 0L,
+            loopReplayPending = view.LoopReplayPending,
+            loopReplayEpoch = view.LoopReplayEpoch,
             loopEnabled = view.LoopEnabled,
             loopSentence = view.LoopSentence,
             autoPauseEnabled = view.AutoPauseEnabled,

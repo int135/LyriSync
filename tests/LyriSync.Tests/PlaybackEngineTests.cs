@@ -143,14 +143,23 @@ public class PlaybackEngineTests
         Assert.True(action.PlayAfter);
         Assert.False(rig.Engine.CountdownActive);
         Assert.Equal(1300, rig.PositionMs);
+        Assert.True(rig.Engine.LoopReplayPending);
+        Assert.Equal(0, rig.Engine.LoopReplayEpoch);
+        Assert.True(rig.Engine.GetView(rig.Snapshot, rig.Now).LoopReplayPending);
 
         // After landing and seeding, the next boundary loops the same line again.
         Assert.Empty(rig.Tick(1300));
+        Assert.False(rig.Engine.LoopReplayPending);
+        Assert.Equal(1, rig.Engine.LoopReplayEpoch);
         Assert.Empty(rig.Tick(1900, advanceMs: 900));
         var second = Assert.Single(rig.Tick(1970));
         Assert.Equal(EngineActionKind.Seek, second.Kind);
         Assert.Equal(1000, second.TargetMs);
         Assert.Equal("loop-sentence", second.Reason);
+        Assert.True(rig.Engine.LoopReplayPending);
+        Assert.Empty(rig.Tick(1300));
+        Assert.False(rig.Engine.LoopReplayPending);
+        Assert.Equal(2, rig.Engine.LoopReplayEpoch);
     }
 
     [Fact]
@@ -172,12 +181,40 @@ public class PlaybackEngineTests
         Assert.True(restart.PlayAfter);
         Assert.False(rig.Engine.CountdownActive);
         Assert.Equal(1300, rig.PositionMs);
+        Assert.True(rig.Engine.LoopReplayPending);
+        Assert.True(rig.Engine.GetView(rig.Snapshot, rig.Now).LoopReplayPending);
 
         Assert.Empty(rig.Tick(1300));
+        Assert.False(rig.Engine.LoopReplayPending);
+        Assert.Equal(1, rig.Engine.LoopReplayEpoch);
         var nextCycle = Assert.Single(rig.Tick(1970, advanceMs: 900));
         Assert.Equal(EngineActionKind.Pause, nextCycle.Kind);
         Assert.True(rig.Engine.CountdownActive);
         Assert.Equal("loop", rig.Engine.GetView(rig.Snapshot, rig.Now).CountdownMode);
+    }
+
+    [Fact]
+    public void Loop_replay_stays_pending_while_the_old_tail_is_still_reported()
+    {
+        var rig = new Rig(autoPause: false);
+        rig.Tick(1100, advanceMs: 0);
+        rig.Invoke((s, now) => rig.Engine.SetLoop(true, s, now));
+
+        var seek = Assert.Single(rig.Tick(1970, execute: false));
+        Assert.Equal(EngineActionKind.Seek, seek.Kind);
+        Assert.True(rig.Engine.LoopReplayPending);
+
+        // A stale SMTC sample from the previous round must not seed the new round or
+        // advance the replay epoch.
+        Assert.Empty(rig.Tick(1970, advanceMs: 100));
+        Assert.True(rig.Engine.LoopReplayPending);
+        Assert.Equal(0, rig.Engine.LoopReplayEpoch);
+
+        rig.Execute(new[] { seek });
+        Assert.Empty(rig.Tick(1300));
+        Assert.False(rig.Engine.LoopReplayPending);
+        Assert.Equal(1, rig.Engine.LoopReplayEpoch);
+        Assert.False(rig.Engine.GetView(rig.Snapshot, rig.Now).LoopReplayPending);
     }
 
     [Fact]

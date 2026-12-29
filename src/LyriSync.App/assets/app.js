@@ -975,20 +975,20 @@
     startVisualFrames();
   }
 
-  function anchorVisual(raw, now, identity, rate, timelineStamp, running) {
+  function anchorVisual(position, now, identity, rate, timelineStamp, running, hostRaw = position) {
     stopVisualFrames();
     visualClock.identity = identity;
-    visualClock.anchor = raw;
+    visualClock.anchor = position;
     visualClock.anchorAt = now;
     visualClock.budget = 140;
     visualClock.rate = rate;
-    visualClock.lastRaw = raw;
+    visualClock.lastRaw = hostRaw;
     visualClock.lastDistinctAt = now;
     visualClock.timelineStamp = timelineStamp;
-    visualClock.value = raw;
+    visualClock.value = position;
     visualClock.lastFrame = now;
     visualClock.running = running;
-    paintVisual(raw, true);
+    paintVisual(position, true);
     startVisualFrames();
   }
 
@@ -1017,9 +1017,15 @@
     }
     const running = !!state.playing && !state.countdownActive && !state.loopReplayPending &&
       !progressGesture && !visualClock.intent;
+    // The host's position already includes SMTC LastUpdatedTime extrapolation. The only
+    // remaining age is host->WebView delivery; compensate it when the render clock runs.
+    const deliveryAgeMs = running && Number.isFinite(captureStamp)
+      ? clamp(Date.now() - captureStamp, 0, 450)
+      : 0;
+    const samplePosition = raw + deliveryAgeMs * rate;
     if (!running || epochChanged || !visualClock.running ||
         Math.abs(rate - visualClock.rate) > 0.01) {
-      anchorVisual(raw, now, identity, rate, timelineStamp, running);
+      anchorVisual(samplePosition, now, identity, rate, timelineStamp, running, raw);
       return;
     }
 
@@ -1030,11 +1036,11 @@
     }
 
     const interval = Math.max(1, now - visualClock.lastDistinctAt);
-    const rawDelta = raw - visualClock.lastRaw;
-    const jump = rawDelta < -45 || rawDelta > Math.max(360, interval * rate + 280) ||
-      Math.abs(raw - visualClock.value) > 480;
+    const sampleDelta = samplePosition - visualClock.anchor;
+    const jump = sampleDelta < -45 || sampleDelta > Math.max(360, interval * rate + 280) ||
+      Math.abs(samplePosition - visualClock.value) > 480;
     if (jump) {
-      anchorVisual(raw, now, identity, rate, timelineStamp, true);
+      anchorVisual(samplePosition, now, identity, rate, timelineStamp, true, raw);
       return;
     }
 
@@ -1047,7 +1053,7 @@
     visualClock.budget = timestampFresh
       ? clamp(reportedInterval * 1.35, 130, 450)
       : clamp(interval * 1.25, 120, 240);
-    visualClock.anchor = raw;
+    visualClock.anchor = samplePosition;
     visualClock.anchorAt = now;
     visualClock.lastRaw = raw;
     visualClock.lastDistinctAt = now;
@@ -1083,19 +1089,34 @@
     const active = state.activeSentence;
     if (active < 0 || active >= lyrics.sentences.length) return;
     const sentence = lyrics.sentences[active];
+    let firstWord = null;
     let currentWord = null;
 
     for (const token of sentence.tokens) {
       if (token.kind !== 'word') continue;
-      let className = 'future';
-      let fraction = 0;
-      if (positionMs >= token.endMs) {
+      if (firstWord === null) firstWord = token.index;
+      if (positionMs >= token.startMs) currentWord = token.index;
+    }
+    // Coverage: the first word owns a leading gap, and the last started word owns
+    // inter-word/tail gaps until the next word takes over. The fill itself still uses
+    // each token's real duration, so this changes emphasis, not timing.
+    if (currentWord === null) currentWord = firstWord;
+
+    for (const token of sentence.tokens) {
+      if (token.kind !== 'word') continue;
+      let className;
+      let fraction;
+      if (token.index === currentWord) {
+        className = 'now';
+        if (positionMs <= token.startMs) fraction = 0;
+        else if (positionMs >= token.endMs) fraction = 1;
+        else fraction = clamp((positionMs - token.startMs) / Math.max(1, token.endMs - token.startMs), 0, 1);
+      } else if (positionMs >= token.startMs) {
         className = 'done';
         fraction = 1;
-      } else if (positionMs >= token.startMs) {
-        className = 'now';
-        fraction = clamp((positionMs - token.startMs) / Math.max(1, token.endMs - token.startMs), 0, 1);
-        currentWord = token.index;
+      } else {
+        className = 'future';
+        fraction = 0;
       }
       const percent = `${(fraction * 100).toFixed(1)}%`;
 

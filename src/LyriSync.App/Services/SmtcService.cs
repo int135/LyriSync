@@ -53,11 +53,22 @@ internal sealed class SmtcService
             var playback = chosen.GetPlaybackInfo();
             var isPlaying = playback.PlaybackStatus ==
                             GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            var capturedAt = DateTime.UtcNow;
+            var lastUpdatedUtc = timeline.LastUpdatedTime == default
+                ? capturedAt
+                : timeline.LastUpdatedTime.UtcDateTime;
             var start = timeline.StartTime.TotalMilliseconds;
             var end = timeline.EndTime.TotalMilliseconds;
             var position = timeline.Position.TotalMilliseconds;
             if (end > 0 && start > 0) position -= start;
             if (end > 0 && start > 0) end -= start;
+            var positionAtCapture = PlaybackPositionEstimator.ResolveTimelinePosition(
+                (long)Math.Round(position),
+                lastUpdatedUtc,
+                capturedAt,
+                isPlaying,
+                playback.PlaybackRate,
+                end > 0 ? (long)Math.Round(end) : 0);
 
             return new PlaybackSnapshot
             {
@@ -67,10 +78,10 @@ internal sealed class SmtcService
                 Title = media.Title ?? "",
                 Artist = media.Artist ?? "",
                 Album = media.AlbumTitle ?? "",
-                PositionMs = Math.Max(0, (long)Math.Round(position)),
+                PositionMs = positionAtCapture,
                 DurationMs = Math.Max(0, (long)Math.Round(end)),
-                CapturedAtUtc = DateTime.UtcNow,
-                TimelineUpdatedAtUtc = timeline.LastUpdatedTime.UtcDateTime,
+                CapturedAtUtc = capturedAt,
+                TimelineUpdatedAtUtc = lastUpdatedUtc,
                 PlaybackRate = playback.PlaybackRate,
                 MediaStatus = playback.PlaybackStatus.ToString(),
             };

@@ -8,7 +8,7 @@ $appProject = Join-Path $root "src\LyriSync.App\LyriSync.App.csproj"
 $testProject = Join-Path $root "tests\LyriSync.Tests\LyriSync.Tests.csproj"
 $distRoot = Join-Path $root "dist"
 $publishDir = Join-Path $distRoot "LyriSync-win-x64"
-$zipPath = Join-Path $distRoot "LyriSync-v1.0.2-win-x64.zip"
+$zipPath = Join-Path $distRoot "LyriSync-v1.0.3-win-x64.zip"
 
 Write-Host "== Running unit tests ==" -ForegroundColor Cyan
 dotnet test $testProject -c $Configuration --nologo

@@ -884,6 +884,11 @@ svg {
   filter: brightness(1.12);
 }
 
+/* The active word stays lifted until the next word takes the highlight. */
+.word-token.now {
+  transform: translateY(-2px);
+}
+
 .word-row {
   display: inline-flex;
   align-items: flex-start;
@@ -2559,4 +2564,3 @@ body:not(.is-bilingual) .lyric-reading .word-meta.romanization-only {
 .window-control[aria-pressed="true"] { color: var(--cyan); background: #19211e; border-color: #42584f; }
 .window-control.window-close:hover { color: #fff; background: #b73339; border-color: #b73339; }
 @media (max-width: 760px) { .window-controls { gap: 0; margin-left: 2px; padding-left: 3px; } .window-control { width: 27px; } }
-
