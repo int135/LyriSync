@@ -45,7 +45,10 @@
     nextLine: $('#next-line'),
     nextLineRow: $('#next-line-row'),
     activeLineWrap: $('.lyric-reading'),
-    activeLinePanel: $('.active-line-wrap'),
+    activeLinePanel: $('#current-line-row'),
+    previousLine: $('#previous-line'),
+    previousLineRow: $('#previous-line-row'),
+    lyricLayoutMode: $('#lyric-layout-mode'),
     lyricRows: $('#lyric-rows'),
     activeLine: $('#active-line'),
     emptyState: $('#empty-state'),
@@ -64,6 +67,9 @@
     listSide: $('#lyrics-side'),
     listToggle: $('#lyrics-list-toggle'),
     customBackground: $('#custom-background'),
+    starEffects: $('#star-effects'),
+    timelineVisibility: $('#timeline-visibility'),
+    timelineCard: $('#timeline-card'),
     baseColor: $('#lyric-base-color'),
     sungColor: $('#lyric-sung-color'),
     resetColors: $('#reset-colors'),
@@ -89,6 +95,7 @@
     sentenceList: $('#sentence-list'),
     toastStack: $('#toast-stack'),
     settingsModal: $('#settings-modal'),
+    settingsTabs: $('#settings-tabs'),
     settingsBackdrop: $('#settings-backdrop'),
     settingsClose: $('#settings-close'),
     settingsCancel: $('#settings-cancel'),
@@ -183,7 +190,7 @@
 
   // UI preferences use their own local namespace. No host/media messages.
   const appearanceKey = 'lyrisync.ui.appearance.v1';
-  const appearanceDefaults = { base: '#8d8d89', sung: '#a9e0d6', opacity: 28, fontScale: 0.85 };
+  const appearanceDefaults = { base: '#8d8d89', sung: '#a9e0d6', opacity: 28, fontScale: 0.85, lines: 2, stars: false, timeline: true };
   let appearance = { ...appearanceDefaults };
   let pictureUrl = null;
   let pictureRevision = 0;
@@ -200,6 +207,9 @@
       if (typeof saved.opacity === 'number' && Number.isFinite(saved.opacity)) {
         appearance.opacity = Math.round(clamp(saved.opacity, 0, 100));
       }
+      appearance.stars = saved.stars === true;
+      appearance.timeline = saved.timeline !== false;
+      if ([1, 2, 3].includes(saved.lines)) appearance.lines = saved.lines;
       if (typeof saved.fontScale === 'number' && Number.isFinite(saved.fontScale)) {
         appearance.fontScale = Math.round(clamp(saved.fontScale, 0.7, 1.2) * 100) / 100;
       }
@@ -221,6 +231,26 @@
     dom.sungColor.value = appearance.sung;
     dom.pictureOpacity.value = String(appearance.opacity);
     setText(dom.pictureOpacityLabel, appearance.opacity + '%');
+    dom.timelineVisibility.checked = appearance.timeline;
+    const timelineChanged = dom.timelineCard.classList.contains('hidden') === appearance.timeline;
+    dom.timelineCard.classList.toggle('hidden', !appearance.timeline);
+    if (timelineChanged) {
+      cancelRowMotion();
+      measureFocusLayout();
+      lastTimelineWord = null;
+      if (appearance.timeline && !state.loopReplayPending && visualClock.identity === visualIdentity()) {
+        updateWordProgress(visualClock.value);
+      }
+    }
+    dom.starEffects.checked = appearance.stars;
+    window.LyriSyncStarfield?.setEnabled(appearance.stars);
+    dom.lyricLayoutMode.value = String(appearance.lines);
+    if (dom.lyricRows.dataset.lines !== String(appearance.lines)) {
+      cancelRowMotion();
+      dom.lyricRows.dataset.lines = String(appearance.lines);
+      renderPreviousRow(state.activeSentence);
+      measureFocusLayout();
+    }
     dom.lyricFontScale.value = String(Math.round(appearance.fontScale * 100));
     setText(dom.lyricFontScaleLabel, Math.round(appearance.fontScale * 100) + '%');
   }
@@ -478,6 +508,15 @@
     renderSentenceLine(dom.nextLine, sentence, { interactive: false, compact });
   }
 
+  // The completed sentence is only a reading cue, never another seek target.
+  function renderPreviousRow(active) {
+    const sentence = appearance.lines === 3 && hasReadyLyrics() && active > 0
+      ? lyrics.sentences[active - 1] : null;
+    if (sentence) renderSentenceLine(dom.previousLine, sentence, { interactive: false, compact: false });
+    else dom.previousLine.replaceChildren();
+    dom.previousLineRow.classList.toggle('hidden', !sentence);
+  }
+
   function showEmptyState(kind) {
     const waiting = kind === 'waiting';
     const scanning = kind === 'scanning';
@@ -519,6 +558,8 @@
 
   let renderedLyric = { trackKey: '', index: -1 };
   let rowMotion = [];
+  let rowMotionGhosts = [];
+  let rowMotionEpoch = 0;
 
   function reduceMotion() {
     return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -527,6 +568,9 @@
   function cancelRowMotion() {
     for (const animation of rowMotion) animation.cancel();
     rowMotion = [];
+    rowMotionEpoch++;
+    for (const ghost of rowMotionGhosts) ghost.remove();
+    rowMotionGhosts = [];
   }
 
   function resetRenderedLyric() {
@@ -534,89 +578,277 @@
     renderedLyric = { trackKey: '', index: -1 };
   }
 
-  function rowMetrics(element) {
-    if (!element || element.classList.contains('hidden')) return null;
-    const rect = element.getBoundingClientRect();
-    return rect.height > 0 ? { center: rect.top + rect.height / 2, height: rect.height } : null;
+  // The singing line does not travel all the way from the preview slot.
+  // Its word baseline is the layout anchor, independent of annotations/next row.
+  let focusTrack = null;
+  let observedStrip = null;
+  let focusObserver = null;
+
+  let dualProfileSource = null;
+  let dualProfile = null;
+
+  function doubleSlotHeight() {
+    if (dualProfileSource !== lyrics || !dualProfile) {
+      dualProfileSource = lyrics;
+      let ipaRows = 0;
+      for (const sentence of lyrics?.sentences || []) {
+        for (const token of sentence.tokens || []) {
+          ipaRows = Math.max(ipaRows, Number(!!token.ipa) + Number(!!token.weakIpa) + Number(!!token.linkToNext));
+        }
+      }
+      dualProfile = { ipaRows: Math.min(2, ipaRows), secondary: !!lyrics?.hasSecondary, cantonese: isCantoneseRomanization() };
+    }
+    const scale = appearance.fontScale, w = window.innerWidth;
+    const main = clamp(w * .035, 30, 49) * scale;
+    let notes = dualProfile.ipaRows
+      ? dualProfile.ipaRows * clamp(w * .0145, 13, 17) * scale * 1.42 + (dualProfile.ipaRows - 1) * 4 + 9 * scale : 0;
+    if (dualProfile.secondary && state.bilingualEnabled) {
+      notes = Math.max(notes, dualProfile.cantonese
+        ? clamp(w * .018, 16, 21) * scale * 1.45 + 9 * scale
+        : clamp(w * .019, 18, 24) * scale * 1.6 + 4);
+    }
+    return Math.ceil(main * 1.14 + 8 + notes);
+  }
+
+  function karaokeTokenLift(ink) {
+    const token = ink.closest('.word-token');
+    const transform = token ? getComputedStyle(token).transform : 'none';
+    return transform === 'none' ? 0 : new DOMMatrixReadOnly(transform).m42;
+  }
+
+  function measureFocusLayout() {
+    if (rowMotion.length || !dom.activeLineWrap.classList.contains('has-focus-line') ||
+        dom.activeLineWrap.classList.contains('is-browsing')) return;
+    const view = dom.activeLine.querySelector('.lyric-viewport');
+    const strip = view?.firstElementChild;
+    if (!strip || !view.clientWidth) return;
+    const gap = parseFloat(getComputedStyle(dom.lyricRows).rowGap) || 0;
+    // Minimum slot heights keep the pair stable when one sentence has no
+    // romanization or translation. Longer annotations may still use extra room.
+    const dualSlot = appearance.lines === 2 ? doubleSlotHeight() : 0;
+    if (dualSlot) {
+      dom.lyricRows.style.setProperty('--dual-slot', dualSlot + 'px');
+    }
+    const panelRect = dom.activeLinePanel.getBoundingClientRect();
+    const first = strip.querySelector('.word-row, .token-punct') || strip;
+    const ink = first.getBoundingClientRect();
+    // Keep the line's layout anchor independent of the restored -2px
+    // karaoke-token lift (including the 160ms intermediate positions).
+    const tokenLift = karaokeTokenLift(first);
+    const reading = dom.activeLineWrap;
+    const layout = getComputedStyle(reading);
+    const space = reading.clientHeight - parseFloat(layout.paddingTop) - parseFloat(layout.paddingBottom);
+    // Dual lines form a single visual group. Single/triple modes retain the
+    // central sung-word anchor. In dual mode reserve the next slot at the end
+    // of the track too, so the last sung line does not jump.
+    const readingRect = reading.getBoundingClientRect();
+    const clientCenter = dom.app.getBoundingClientRect().top + dom.app.clientHeight / 2;
+    const focusY = appearance.lines === 1
+      ? clamp(clientCenter - readingRect.top - parseFloat(layout.paddingTop), 0, space)
+      : space / 2;
+    const center = dualSlot
+      ? (space - (dualSlot * 1.88 + gap)) / 2
+      : focusY - (ink.top - tokenLift - panelRect.top + ink.height / 2);
+    // Only give up the central baseline if the current words and next preview
+    // physically would not fit. Extreme annotations remain scroll-accessible.
+    const nextInk = dom.nextLine.querySelector('.word-row, .token-punct');
+    let nextLead = nextInk && dom.nextLineRow.offsetHeight > 0
+      ? nextInk.getBoundingClientRect().bottom - dom.nextLineRow.getBoundingClientRect().top +
+        gap : 0;
+    const before = panelRect.top - dom.lyricRows.getBoundingClientRect().top;
+    const prevSpace = appearance.lines === 3 && dom.previousLineRow.offsetHeight
+      ? dom.previousLineRow.offsetHeight + gap : 0;
+    const completeNext = dom.nextLineRow.offsetHeight ? dom.nextLineRow.getBoundingClientRect().height + gap : 0;
+    if (prevSpace + panelRect.height + completeNext <= space) nextLead = completeNext;
+    const upperLimit = Math.max(0, space - before - panelRect.height - nextLead);
+    const top = Math.round(clamp(center - before, Math.min(prevSpace, upperLimit), upperLimit));
+    dom.lyricRows.style.marginTop = top + 'px';
+    const origin = strip.getBoundingClientRect().left;
+    const marks = new Map();
+    for (const [index, el] of wordEls) {
+      const r = el.querySelector('.word-text').getBoundingClientRect();
+      marks.set(index, { left: r.left - origin, width: r.width });
+    }
+    focusTrack = { view, marks, width: view.clientWidth, max: Math.max(0, view.scrollWidth - view.clientWidth) };
+    if (focusObserver && observedStrip !== strip) {
+      if (observedStrip) focusObserver.unobserve(observedStrip);
+      observedStrip = strip;
+      focusObserver.observe(strip);
+    }
+    if (visualClock.identity === visualIdentity()) followPosition(visualClock.value);
+  }
+
+  function followWord(index, fraction) {
+    const track = focusTrack, mark = track?.marks.get(index);
+    if (!mark || !track.max) return;
+    // Keep the portion being sung in a comfortable reading column. Seeking and
+    // replay re-use the same media clock; pauses never advance a free-running marquee.
+    const left = clamp(mark.left + mark.width * fraction - track.width * .45, 0, track.max);
+    if (Math.abs(track.view.scrollLeft - left) >= .5) track.view.scrollLeft = left;
+  }
+
+  function followPosition(position) {
+    const tokens = activeVisualSentence()?.tokens;
+    if (!tokens) return;
+    let t = null;
+    for (const token of tokens) {
+      if (token.kind !== 'word') continue;
+      if (position < token.startMs && t) break;
+      t = token;
+      if (position <= token.endMs) break;
+    }
+    if (t) followWord(t.index, clamp((position - t.startMs) / Math.max(1, t.endMs - t.startMs), 0, 1));
+  }
+
+  function visibleRowMap(index, includeOutgoing = false) {
+    const rows = new Map();
+    function add(sentenceIndex, node, ghost = null) {
+      if (sentenceIndex < 0 || rows.has(sentenceIndex) || !node?.offsetHeight || node.classList.contains('hidden')) return;
+      const ink = node.querySelector('.word-row, .token-punct');
+      if (!ink) return;
+      const rect = node.getBoundingClientRect(), text = ink.getBoundingClientRect();
+      const opacity = (Number(getComputedStyle(node).opacity) || 0) *
+        (ghost ? Number(getComputedStyle(ghost).opacity) : 1);
+      if (ghost && opacity < .03) return;
+      const rowScale = rect.width / Math.max(1, node.offsetWidth);
+      rows.set(sentenceIndex, {
+        node, rect, ink: text, anchor: text.top + text.height / 2 - karaokeTokenLift(ink) * rowScale, opacity,
+        isOutgoing: !!ghost, scrollLeft: node.querySelector('.lyric-viewport')?.scrollLeft || 0,
+      });
+    }
+    add(index - 1, dom.previousLineRow);
+    add(index, dom.activeLinePanel);
+    add(index + 1, dom.nextLineRow);
+    // When a user immediately reverses an adjacent step, a sentence retiring
+    // from the old track may still be on screen. Continue from that position.
+    if (includeOutgoing) {
+      for (const ghost of rowMotionGhosts) add(Number(ghost.dataset.sentenceIndex), ghost.firstElementChild, ghost);
+    }
+    return rows;
+  }
+
+
+  function laneGap(index, rows) {
+    const item = rows.get(index);
+    if (!item) return 0;
+    const gaps = [rows.get(index - 1), rows.get(index + 1)].filter(Boolean)
+      .map(neighbor => Math.abs(neighbor.anchor - item.anchor)).filter(x => x > 1);
+    return gaps.length ? Math.min(...gaps) : 0;
+  }
+
+  function captureOutgoing(index, item) {
+    const reading = dom.activeLineWrap.getBoundingClientRect();
+    const ghost = document.createElement('div');
+    ghost.className = 'lyric-rows lyric-motion-outgoing';
+    ghost.dataset.lines = String(appearance.lines);
+    ghost.dataset.sentenceIndex = String(index);
+    ghost.style.setProperty('--dual-slot', dom.lyricRows.style.getPropertyValue('--dual-slot'));
+    ghost.style.left = (item.rect.left - reading.left) + 'px';
+    ghost.style.top = (item.rect.top - reading.top) + 'px';
+    ghost.style.width = item.node.offsetWidth + 'px';
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.inert = true;
+    const row = item.node.cloneNode(true);
+    for (const el of [row, ...row.querySelectorAll('[id]')]) {
+      if (el.id) { el.dataset.motionId = el.id; el.removeAttribute('id'); }
+    }
+    for (const el of row.querySelectorAll('[aria-live]')) el.removeAttribute('aria-live');
+    row.style.position = 'relative'; row.style.inset = 'auto';
+    row.style.transform = 'none'; row.style.opacity = '1';
+    ghost.appendChild(row);
+    return {
+      ghost, scrolls: [...item.node.querySelectorAll('.lyric-viewport')].map(el => el.scrollLeft),
+      scale: item.rect.width / Math.max(1, item.node.offsetWidth),
+    };
   }
 
   function captureRowMotion(active) {
-    const busy = rowMotion.some(animation => animation.playState === 'running');
+    const step = active - renderedLyric.index;
+    const direction = !reduceMotion() && !state.loopReplayPending &&
+      !dom.activeLineWrap.classList.contains('is-browsing') &&
+      renderedLyric.trackKey === state.trackKey && renderedLyric.index >= 0 && Math.abs(step) === 1
+      ? Math.sign(step) : 0;
+    const oldRows = direction && appearance.lines > 1 ? visibleRowMap(renderedLyric.index, true) : new Map();
+    const outgoing = [];
+    if (oldRows.size) {
+      const retained = new Set([active, active + 1]);
+      if (appearance.lines === 3) retained.add(active - 1);
+      for (const [index, item] of oldRows) {
+        if (!retained.has(index) && !item.isOutgoing) outgoing.push({ index, item, ...captureOutgoing(index, item) });
+      }
+    }
+    // Fast steps cancel the previous motion after capturing the actual rendered
+    // positions. A same-line replay or a long seek never invents intermediate
+    // lyric identities or starts a second playback operation.
     cancelRowMotion();
-    const direction = active - renderedLyric.index;
-    if (busy || reduceMotion() || renderedLyric.trackKey !== state.trackKey ||
-        renderedLyric.index < 0 || Math.abs(direction) !== 1 || state.loopReplayPending) return null;
-
-    const current = rowMetrics(dom.activeLinePanel);
-    const next = rowMetrics(dom.nextLineRow);
-    if (!current || (direction > 0 && !next)) return null;
-
-    return { direction, current, next, gap: 8 };
+    return { direction, oldRows, outgoing };
   }
 
   function animateRows(snapshot, active) {
     renderedLyric = { trackKey: state.trackKey, index: active };
-    if (!snapshot || active < 0) return;
-
-    const current = rowMetrics(dom.activeLinePanel);
-    const next = rowMetrics(dom.nextLineRow);
-    if (!current) return;
-
-    const duration = 320;
-    const easing = 'cubic-bezier(0.22, 0.76, 0.25, 1)';
-    const motion = [];
-
-    if (snapshot.direction > 0) {
-      if (snapshot.next) {
-        const delta = snapshot.next.center - current.center;
-        if (Math.abs(delta) > 0.5) {
-          motion.push(dom.activeLinePanel.animate([
-            { transform: `translateY(${delta}px)` },
-            { transform: 'translateY(0)' },
-          ], { duration, easing, fill: 'both' }));
-        }
-      }
-      if (next) {
-        const pitch = snapshot.next && snapshot.current
-          ? snapshot.next.center - snapshot.current.center
-          : snapshot.current.height + snapshot.gap;
-        const startCenter = (snapshot.next ? snapshot.next.center : next.center) + pitch;
-        const delta = startCenter - next.center;
-        if (Math.abs(delta) > 0.5) {
-          motion.push(dom.nextLineRow.animate([
-            { transform: `translateY(${delta}px)` },
-            { transform: 'translateY(0)' },
-          ], { duration, easing, fill: 'both' }));
-        }
-      }
+    const { direction, oldRows, outgoing } = snapshot;
+    if (!direction || reduceMotion()) return;
+    if (appearance.lines === 1) {
+      rowMotion.push(dom.activeLinePanel.animate([{ opacity: .85 }, { opacity: 1 }], { duration: 180 }));
     } else {
-      const startCenter = snapshot.current.center - (snapshot.current.height + snapshot.gap);
-      const delta = startCenter - current.center;
-      if (Math.abs(delta) > 0.5) {
-        motion.push(dom.activeLinePanel.animate([
-          { transform: `translateY(${delta}px)` },
-          { transform: 'translateY(0)' },
-        ], { duration, easing, fill: 'both' }));
-      }
-      if (next) {
-        const delta = snapshot.current.center - next.center;
-        if (Math.abs(delta) > 0.5) {
-          motion.push(dom.nextLineRow.animate([
-            { transform: `translateY(${delta}px)` },
-            { transform: 'translateY(0)' },
-          ], { duration, easing, fill: 'both' }));
+      const newRows = visibleRowMap(active);
+      const gap = laneGap(active, newRows) || laneGap(active - direction, oldRows)
+        || Math.max(24, dom.activeLinePanel.offsetHeight);
+      const options = { duration: Math.round(clamp(310 + gap * .55, 345, 435)),
+        easing: 'cubic-bezier(.25,.38,.25,1)' };
+      for (const [index, item] of newRows) {
+        const old = oldRows.get(index);
+        // Keep the completed line's horizontally visible portion while it
+        // becomes the previous-line cue. The new live row still uses the
+        // actual current token/time, never the outgoing row's progress.
+        if (index < active && old?.scrollLeft) {
+          const viewport = item.node.querySelector('.lyric-viewport');
+          if (viewport) viewport.scrollLeft = old.scrollLeft;
         }
+        // FLIP by actual sentence identity: the very same former preview
+        // begins in its previous on-screen slot, then becomes the sung line.
+        const dy = old ? old.anchor - item.anchor : direction * (laneGap(index, newRows) || gap);
+        const scale = old ? clamp(old.ink.height / Math.max(1, item.ink.height), .65, 1.4) : 1;
+        const origin = '50% ' + (item.anchor - item.rect.top) + 'px';
+        rowMotion.push(item.node.animate([
+          { transform: 'translateY(' + dy + 'px) scale(' + scale + ')', transformOrigin: origin,
+            opacity: old ? old.opacity : .06 },
+          { transform: 'translateY(0px) scale(1)', transformOrigin: origin, opacity: item.opacity },
+        ], options));
+      }
+
+      for (const item of outgoing) {
+        const ghost = item.ghost;
+        dom.activeLineWrap.appendChild(ghost);
+        rowMotionGhosts.push(ghost);
+        const views = ghost.querySelectorAll('.lyric-viewport');
+        item.scrolls.forEach((left, index) => { if (views[index]) views[index].scrollLeft = left; });
+        const distance = laneGap(item.index, oldRows) || gap;
+        const scale = clamp(item.scale, .65, 1.4);
+        rowMotion.push(ghost.animate([
+          { transform: 'translateY(0px) scale(' + scale + ')', transformOrigin: '0 0',
+            opacity: item.item.opacity },
+          { transform: 'translateY(' + (-direction * distance) + 'px) scale(' + scale + ')',
+            transformOrigin: '0 0', opacity: 0 },
+        ], options));
       }
     }
-
-    rowMotion.push(...motion);
+    if (!rowMotion.length) return;
+    const epoch = rowMotionEpoch;
+    Promise.allSettled(rowMotion.map(animation => animation.finished)).then(() => {
+      if (epoch !== rowMotionEpoch) return;
+      cancelRowMotion();
+      measureFocusLayout();
+    });
   }
+
 
   // ------------------------------------------------------------------ lyric rendering
 
   function clearLyricsDom() {
     cancelListScroll();
     closeLyricBrowse();
+    focusTrack = null;
     resetVisualClock();
     resetRenderedLyric();
     listManualUntil = 0;
@@ -652,7 +884,9 @@
 
   function syncBilingualClass() {
     const hasSecondary = !!(lyrics && lyrics.hasSecondary);
-    document.body.classList.toggle('is-bilingual', hasSecondary && !!state.bilingualEnabled);
+    const visible = hasSecondary && !!state.bilingualEnabled;
+    if (document.body.classList.contains('is-bilingual') !== visible) cancelRowMotion();
+    document.body.classList.toggle('is-bilingual', visible);
   }
 
   function syncLyricsView() {
@@ -660,7 +894,11 @@
     const active = state.activeSentence;
     const validActive = ready && active >= 0 && active < lyrics.sentences.length;
 
+    dom.activeLineWrap.classList.toggle('has-focus-line', validActive);
+    if (!validActive) dom.lyricRows.style.removeProperty('margin-top');
     if (!validActive) {
+      focusTrack = null;
+      renderPreviousRow(-1);
       if (renderedLyric.index >= 0) resetRenderedLyric();
       let kind;
       if (!state.connected) kind = 'waiting';
@@ -705,11 +943,10 @@
       dom.emptyState.classList.add('hidden');
       dom.activeLine.classList.remove('hidden');
       const nextSentence = active + 1 < lyrics.sentences.length ? lyrics.sentences[active + 1] : null;
-      const rowCompact = sentenceRequiresCompact(sentence) ||
-        (nextSentence ? sentenceRequiresCompact(nextSentence) : false);
-      renderActiveSentence(sentence, rowCompact);
+      renderPreviousRow(active);
+      renderActiveSentence(sentence, false);
       renderTimeline(sentence);
-      renderQueuedSentence(nextSentence, rowCompact);
+      renderQueuedSentence(nextSentence, false);
       dom.lineCounter.textContent = `${String(active + 1).padStart(2, '0')} / ${String(lyrics.sentences.length).padStart(2, '0')}`;
       dom.scriptBadge.classList.remove('hidden');
       dom.scriptBadge.textContent = sentence.script === 'zh'
@@ -723,6 +960,7 @@
         dom.variantBadge.classList.add('hidden');
       }
       dom.activeLineWrap.scrollTop = 0;
+      measureFocusLayout();
       animateRows(rowSnapshot, active);
       lastTimelineWord = null;
     }
@@ -734,9 +972,13 @@
   // one Cantonese syllable per individual character, in order.
   // Translation, split/mixed scripts and any ambiguity remain a
   // complete second line verbatim.
+  function isCantoneseRomanization() {
+    return !!lyrics && lyrics.secondaryKind === 'romanization' &&
+      /粤语|粤拼|Jyutping|Cantonese/i.test(lyrics.secondaryLabel || '');
+  }
+
   function getAlignedRomanization(sentence, words) {
-    if (!lyrics || lyrics.secondaryKind !== 'romanization' ||
-        !/粤语|粤拼|Jyutping|Cantonese/i.test(lyrics.secondaryLabel || '') ||
+    if (!isCantoneseRomanization() ||
         sentence.script !== 'zh' || !words.length ||
         typeof sentence.secondaryText !== 'string' || !sentence.secondaryText.trim()) return null;
 
@@ -753,18 +995,42 @@
   }
 
   function sentenceRequiresCompact(sentence) {
-    const words = sentence.tokens.filter((token) => token.kind === 'word');
-    return words.length > 14 || sentence.plainText.length > 62;
+    const words = (sentence.tokens || []).filter((token) => token.kind === 'word');
+    return words.length > 14 || String(sentence.plainText || sentence.text || '').length > 62;
+  }
+
+  function suppliedUntimedHan(sentence, words) {
+    if (words.some(token => typeof token.text === 'string' && token.text.trim())) return '';
+    // Defensive only: a valid native QRC always contains a timed word.
+    // If a display payload already supplies original Han text but has no
+    // usable word tokens, show that exact text without inventing timestamps.
+    return [sentence.plainText, sentence.text].find(text =>
+      typeof text === 'string' && /\p{Script=Han}/u.test(text)) || '';
   }
 
   function renderSentenceLine(line, sentence, { interactive = false, wordMap = null, compact = null } = {}) {
     line.replaceChildren();
-    const words = sentence.tokens.filter((token) => token.kind === 'word');
+    const words = (sentence.tokens || []).filter((token) => token.kind === 'word');
     const romanization = getAlignedRomanization(sentence, words);
+    const untimedHan = suppliedUntimedHan(sentence, words);
     line.className = `active-line ${sentence.script === 'zh' ? 'is-zh' : 'is-en'}${interactive ? '' : ' queued-line'}`;
     if (compact === null ? sentenceRequiresCompact(sentence) : compact) line.classList.add('compact');
 
-    for (const token of sentence.tokens) {
+    const viewport = document.createElement('div');
+    viewport.className = 'lyric-viewport';
+    const strip = document.createElement('div');
+    strip.className = 'lyric-strip';
+    viewport.appendChild(strip);
+    line.appendChild(viewport);
+    if (untimedHan) {
+      viewport.classList.add('untimed-han');
+      const plain = document.createElement('span');
+      plain.className = 'word-row han-static-line';
+      plain.textContent = untimedHan;
+      plain.title = untimedHan;
+      strip.appendChild(plain);
+    }
+    for (const token of (untimedHan ? [] : (sentence.tokens || []))) {
       if (token.kind === 'space') continue;
       if (token.kind === 'word') {
         const button = document.createElement(interactive ? 'button' : 'span');
@@ -789,7 +1055,22 @@
         const text = document.createElement('span');
         text.className = 'word-text';
         text.textContent = token.text;
-        row.appendChild(text);
+        // A Han glyph must remain ordinary visible text even if Chromium's
+        // gradient-text paint layer is lost during clipping or transforms.
+        // The timed overlay uses exactly the same supplied text and --p.
+        if (/\p{Script=Han}/u.test(token.text || '')) {
+          text.classList.add('han-text');
+          const paint = document.createElement('span');
+          paint.className = 'han-paint';
+          const overlay = document.createElement('span');
+          overlay.className = 'han-progress-overlay';
+          overlay.setAttribute('aria-hidden', 'true');
+          overlay.textContent = token.text;
+          paint.append(text, overlay);
+          row.appendChild(paint);
+        } else {
+          row.appendChild(text);
+        }
         if (token.linkToNext) {
           const mark = document.createElement('span');
           mark.className = 'link-mark';
@@ -838,14 +1119,14 @@
             }
           });
         }
-        line.appendChild(button);
+        strip.appendChild(button);
         if (wordMap) wordMap.set(token.index, button);
       } else {
         const punct = document.createElement('span');
         punct.className = 'token-punct';
         punct.textContent = token.text;
         punct.setAttribute('aria-hidden', 'true');
-        line.appendChild(punct);
+        strip.appendChild(punct);
       }
     }
 
@@ -853,7 +1134,7 @@
 
     if (sentence.secondaryText && !romanization) {
       const secondary = document.createElement('div');
-      secondary.className = 'active-secondary';
+      secondary.className = 'active-secondary' + (isCantoneseRomanization() ? ' is-jyutping' : '');
       if (lyrics && lyrics.secondaryLabel) {
         const label = document.createElement('span');
         label.className = 'secondary-label';
@@ -877,7 +1158,7 @@
     const container = dom.wordTimeline;
     container.replaceChildren();
     timelineEls.clear();
-    const words = sentence.tokens.filter((token) => token.kind === 'word');
+    const words = (sentence.tokens || []).filter((token) => token.kind === 'word');
     if (words.length === 0) {
       const placeholder = document.createElement('div');
       placeholder.className = 'timeline-empty';
@@ -1118,6 +1399,7 @@
     }
     lastTimelineWord = null;
     dom.wordTimeline.scrollTo({ left: 0, behavior: 'auto' });
+    if (focusTrack) focusTrack.view.scrollLeft = 0;
     void dom.activeLine.offsetWidth;
     window.requestAnimationFrame(() => {
       dom.activeLine.classList.remove('loop-visual-reset');
@@ -1133,7 +1415,7 @@
     let firstWord = null;
     let currentWord = null;
 
-    for (const token of sentence.tokens) {
+    for (const token of sentence.tokens || []) {
       if (token.kind !== 'word') continue;
       if (firstWord === null) firstWord = token.index;
       if (positionMs >= token.startMs) currentWord = token.index;
@@ -1143,7 +1425,7 @@
     // each token's real duration, so this changes emphasis, not timing.
     if (currentWord === null) currentWord = firstWord;
 
-    for (const token of sentence.tokens) {
+    for (const token of sentence.tokens || []) {
       if (token.kind !== 'word') continue;
       let className;
       let fraction;
@@ -1161,6 +1443,7 @@
       }
       const percent = `${(fraction * 100).toFixed(1)}%`;
 
+      if (token.index === currentWord) followWord(token.index, fraction);
       const wordEl = wordEls.get(token.index);
       if (wordEl) {
         wordEl.classList.toggle('done', className === 'done');
@@ -1182,7 +1465,7 @@
     if (currentWord !== lastTimelineWord && currentWord !== null) {
       lastTimelineWord = currentWord;
       const segEl = timelineEls.get(currentWord);
-      if (segEl) {
+      if (segEl && appearance.timeline) {
         const rect = segEl.getBoundingClientRect();
         const container = dom.wordTimeline.getBoundingClientRect();
         if (rect.left < container.left + 12 || rect.right > container.right - 12) {
@@ -1226,7 +1509,7 @@
       copy.className = 'row-copy';
       const text = document.createElement('span');
       text.className = 'row-text';
-      text.textContent = sentence.plainText;
+      text.textContent = sentence.plainText || sentence.text || '';
       const secondary = document.createElement('span');
       secondary.className = 'row-secondary';
       secondary.textContent = sentence.secondaryText || '';
@@ -1741,6 +2024,18 @@
 
   // ------------------------------------------------------------------ settings modal
 
+  function showSettingsPage(page) {
+    if (modal.saving) return;
+    modal.side = null;
+    updateCaptureFields();
+    for (const tab of dom.settingsTabs.querySelectorAll('[role="tab"]')) {
+      const selected = tab.dataset.page === page;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).classList.toggle('hidden', !selected);
+    }
+  }
+
   function openSettings(event) {
     settingsTrigger = event && event.currentTarget instanceof HTMLElement ? event.currentTarget : dom.settingsBtn;
     modal.open = true;
@@ -1750,6 +2045,7 @@
     modal.pending.prev = captureFromState(state.hotkeys && state.hotkeys.prev);
     modal.pending.next = captureFromState(state.hotkeys && state.hotkeys.next);
     dom.settingsModal.classList.remove('hidden');
+    showSettingsPage(settingsTrigger === dom.hotkeyChip || settingsTrigger === dom.hotkeyBannerBtn ? 'hotkeys' : 'function');
     dom.app.inert = true;
     dom.settingsClose.focus();
     dom.settingsSave.disabled = false;
@@ -1909,6 +2205,12 @@
   let browseWheelSum = 0;
   let browseWheelAt = -Infinity;
   let browseStepAt = -Infinity;
+  let browseReturnTimer = 0;
+
+  function armBrowseReturn() {
+    clearTimeout(browseReturnTimer);
+    if (browseIndex !== null) browseReturnTimer = setTimeout(closeLyricBrowse, 4000);
+  }
 
   function makeBrowseUi() {
     const layer = document.createElement('div');
@@ -1956,6 +2258,8 @@
   }
 
   function closeLyricBrowse() {
+    clearTimeout(browseReturnTimer);
+    browseReturnTimer = 0;
     if (browseAnimation) { browseAnimation.cancel(); browseAnimation = null; }
     browseIndex = null;
     browseTrackKey = '';
@@ -1965,6 +2269,7 @@
     if (!browseUi) return;
     browseUi.layer.classList.add('hidden');
     dom.activeLineWrap.classList.remove('is-browsing');
+    measureFocusLayout();
   }
 
   function renderBrowseSentence(element, index) {
@@ -1976,9 +2281,9 @@
 
     const main = document.createElement('div');
     main.className = 'browse-primary';
-    if (index === state.activeSentence && Array.isArray(sentence.tokens) && sentence.tokens.length) {
+    if (index === state.activeSentence && Array.isArray(sentence.tokens) && sentence.tokens.some(t => t.kind === 'word' && t.text)) {
       // Display existing real-time token progress only for the live sentence.
-      for (const token of sentence.tokens) {
+      for (const token of sentence.tokens || []) {
         const text = token.text || '';
         if (token.kind !== 'word') {
           main.append(document.createTextNode(text || (token.kind === 'space' ? ' ' : '')));
@@ -1994,7 +2299,7 @@
         if (token.trailSpace) main.append(document.createTextNode(' '));
       }
     } else {
-      main.textContent = sentence.plainText;
+      main.textContent = suppliedUntimedHan(sentence, sentence.tokens || []) || sentence.plainText || sentence.text || '';
     }
     element.appendChild(main);
     if (sentence.secondaryText) {
@@ -2019,6 +2324,7 @@
     setText(browseUi.time, formatTime(sentence.startMs));
     browseUi.play.title = '从 ' + formatTime(sentence.startMs) + ' 播放这句';
     browseUi.play.setAttribute('aria-label', browseUi.play.title);
+    cancelRowMotion();
     browseUi.layer.classList.remove('hidden');
     dom.activeLineWrap.classList.add('is-browsing');
     browseRenderedActive = state.activeSentence;
@@ -2044,6 +2350,7 @@
     if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
         !hasReadyLyrics() || Math.abs(event.deltaX) >= Math.abs(event.deltaY) || !event.deltaY) return;
 
+    if (browseIndex !== null) armBrowseReturn(); // Include touchpad micro-scrolls and list boundaries.
     const direction = event.deltaY > 0 ? 1 : -1;
     const base = browseIndex === null ? Math.max(-1, state.activeSentence) : browseIndex;
     const next = clamp(base + direction, 0, lyrics.sentences.length - 1);
@@ -2061,6 +2368,7 @@
     browseStepAt = now;
     browseIndex = next;
     browseTrackKey = state.trackKey;
+    armBrowseReturn();
     renderLyricBrowse(direction);
   }
 
@@ -2104,12 +2412,29 @@
       applyAppearance();
     });
     dom.pictureOpacity.addEventListener('change', saveAppearance);
+    dom.timelineVisibility.addEventListener('change', () => {
+      appearance.timeline = dom.timelineVisibility.checked;
+      applyAppearance();
+      saveAppearance();
+    });
+    dom.starEffects.addEventListener('change', () => {
+      appearance.stars = dom.starEffects.checked;
+      applyAppearance();
+      saveAppearance();
+    });
+    dom.lyricLayoutMode.addEventListener('change', () => {
+      appearance.lines = Number(dom.lyricLayoutMode.value);
+      applyAppearance();
+      saveAppearance();
+    });
     dom.lyricFontScale.addEventListener('input', () => {
+      cancelRowMotion();
       appearance.fontScale = Number(dom.lyricFontScale.value) / 100;
       applyAppearance();
     });
     dom.lyricFontScale.addEventListener('change', saveAppearance);
     dom.resetFontScale.addEventListener('click', () => {
+      cancelRowMotion();
       appearance.fontScale = appearanceDefaults.fontScale;
       applyAppearance();
       saveAppearance();
@@ -2143,6 +2468,21 @@
     });
 
     dom.topmostBtn.addEventListener('click', () => send({ type: 'setTopmost', enabled: !state.topmost }));
+    dom.settingsTabs.addEventListener('click', event => {
+      const tab = event.target.closest('[role="tab"]');
+      if (tab) showSettingsPage(tab.dataset.page);
+    });
+    dom.settingsTabs.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || modal.saving) return;
+      const tabs = [...dom.settingsTabs.querySelectorAll('[role="tab"]')];
+      const current = tabs.indexOf(document.activeElement);
+      if (current < 0) return;
+      event.preventDefault();
+      const index = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+        (current + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+      showSettingsPage(tabs[index].dataset.page);
+      tabs[index].focus();
+    });
     dom.hotkeyChip.addEventListener('click', openSettings);
     dom.settingsBtn.addEventListener('click', openSettings);
     dom.hotkeyBannerBtn.addEventListener('click', openSettings);
@@ -2187,6 +2527,15 @@
 
   function init() {
     bindUi();
+    window.addEventListener('resize', cancelRowMotion, { passive: true });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) cancelRowMotion(); });
+    window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', event => {
+      if (event.matches) { cancelRowMotion(); measureFocusLayout(); }
+    });
+    if (typeof ResizeObserver === 'function') {
+      focusObserver = new ResizeObserver(measureFocusLayout);
+      for (const el of [dom.activeLineWrap, dom.activeLinePanel, dom.previousLineRow, dom.nextLineRow]) focusObserver.observe(el);
+    }
     readAppearance();
     applyAppearance();
     void restorePicture();

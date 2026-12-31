@@ -2566,8 +2566,7 @@ body:not(.is-bilingual) .lyric-reading .word-meta.romanization-only {
 .window-control.window-close:hover { color: #fff; background: #b73339; border-color: #b73339; }
 @media (max-width: 760px) { .window-controls { gap: 0; margin-left: 2px; padding-left: 3px; } .window-control { width: 27px; } }
 
-/* Two-line lyric window. Current and next rows use the same token layout and
-   type scale; only the outgoing row is rendered transiently during a slide. */
+/* Two adjacent reading slots share token markup and the user's type scale. */
 .lyric-reading { position: relative; }
 .lyric-rows {
   position: relative;
@@ -2644,3 +2643,123 @@ body.is-bilingual .lyric-reading .active-line.is-zh .word-token.has-aligned-roma
 .appearance-sample {
   font-size: calc(17px * var(--lyric-font-scale, .85));
 }
+
+
+/* Anchor the first sung text row, not the bounding box of both sentences.
+   Keep long token/phonetic strips intact; the untimed translation stays still. */
+.lyric-reading.has-focus-line:not(.is-browsing) { justify-content: flex-start; }
+/* The previous preview floats above the focus row so its first appearance
+   never pushes the active words down, even for a single render frame. */
+.lyric-rows { gap: clamp(5px, .8vh, 9px); overflow: visible; transition-property: none !important; }
+.lyric-rows > .active-line-wrap { padding: 0; }
+.lyric-rows .active-line { display: block; min-width: 0; width: 100%; padding: 2px 0; }
+.lyric-rows .active-line.hidden { display: none; }
+.lyric-viewport {
+  width: 100%; overflow: hidden; scroll-behavior: auto; overflow-anchor: none;
+}
+.lyric-strip {
+  width: max-content; min-width: 100%; display: flex; flex-flow: row nowrap;
+  justify-content: center; align-items: flex-start; padding: 2px 0;
+}
+.lyric-strip .token-punct { flex: none; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .lyric-strip .word-token.now { transform: none; } }
+.lyric-rows .active-secondary { margin-top: 4px; padding-top: 0; }
+.lyric-rows .active-secondary .secondary-text { overflow-wrap: anywhere; }
+.next-line-wrap { opacity: .8; }
+.next-line-wrap .active-line { zoom: .88; width: auto; }
+
+.lyric-rows[data-lines="1"] > .next-line-wrap { display: none; }
+.lyric-rows .previous-line-wrap {
+  position: absolute; inset-inline: 0; top: auto; bottom: calc(100% + clamp(5px, .8vh, 9px));
+  pointer-events: none;
+}
+.lyric-rows[data-lines="3"] > .previous-line-wrap,
+.lyric-rows[data-lines="3"] > .next-line-wrap { opacity: .72; }
+.lyric-rows[data-lines="3"] .queued-line { zoom: 1; width: 100%; }
+#lyric-layout-mode {
+  margin-left: auto; font: inherit; color: var(--text); background: #191919;
+  border: 1px solid #414141; padding: 4px 8px; border-radius: 5px;
+}
+
+/* Transparent between wallpaper and controls; never intercepts a click. */
+#background-stars { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; }
+#background-stars[hidden] { display: none; }
+.star-option { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; color: var(--text); cursor: pointer; }
+.star-option input { width: 18px; height: 18px; accent-color: var(--cyan); cursor: pointer; }
+
+/* Main-line Cantonese romanization gets one size step, independent of IPA.
+   Unaligned Cantonese remains an intact secondary line, never an inferred map. */
+#active-line .word-meta .aligned-romanization,
+.lyric-motion-outgoing [data-motion-id="active-line"] .word-meta .aligned-romanization,
+.lyric-rows[data-lines="3"] .word-meta .aligned-romanization {
+  font-size: calc(clamp(16px, 1.8vw, 21px) * var(--lyric-font-scale, .85));
+}
+#active-line .active-secondary.is-jyutping .secondary-text,
+.lyric-motion-outgoing [data-motion-id="active-line"] .active-secondary.is-jyutping .secondary-text,
+.lyric-rows[data-lines="3"] .active-secondary.is-jyutping .secondary-text {
+  font-size: calc(clamp(21px, 2.2vw, 27px) * var(--lyric-font-scale, .85));
+}
+.lyric-reading.has-focus-line .lyric-rows[data-lines="2"] > #current-line-row,
+.lyric-reading.has-focus-line .lyric-motion-outgoing[data-lines="2"] > [data-motion-id="current-line-row"] {
+  min-height: var(--dual-slot, 0px); justify-content: flex-start;
+}
+.lyric-reading.has-focus-line .lyric-rows[data-lines="2"] > #next-line-row,
+.lyric-reading.has-focus-line .lyric-motion-outgoing[data-lines="2"] > [data-motion-id="next-line-row"] {
+  min-height: calc(var(--dual-slot, 0px) * .88); justify-content: flex-start;
+}
+.lyric-reading.has-focus-line .lyric-rows[data-lines="2"] .active-line {
+  margin: 0;
+}
+
+/* Layout changes must be atomic even with reduced-motion global rules. */
+.lyric-rows .active-line, .lyric-rows > .active-line-wrap { transition-property: none !important; }
+
+/* Keep the category strip and close button fixed while each page scrolls. */
+#settings-modal .modal-panel {
+  display: flex; flex-direction: column; height: min(620px, calc(100vh - 32px)); overflow: hidden;
+}
+.settings-tabs {
+  flex: none; display: flex; gap: 6px; margin: 16px 0 8px; padding-bottom: 8px;
+  border-bottom: 1px solid #2b2b2b;
+}
+.settings-tabs button {
+  flex: 1; border: 0; background: transparent; border-radius: 6px; padding: 9px 8px;
+  color: var(--muted); cursor: pointer; font-weight: 600;
+}
+.settings-tabs button[aria-selected="true"] { color: var(--cyan); background: #222a27; }
+.settings-tabs button:hover { color: var(--text); }
+.settings-pages { display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
+.settings-pages > .settings-page { flex: 1; min-height: 0; min-width: 0; max-height: 100%; overflow-y: auto; overscroll-behavior: contain; margin: 0; border: 0; padding: 8px 4px 6px 0; }
+.settings-pages .settings-page.hidden { display: none !important; }
+
+/* A transient, noninteractive visual copy for the outgoing transition. */
+.lyric-reading > .lyric-motion-outgoing {
+  position: absolute; z-index: 2; margin: 0; pointer-events: none; user-select: none;
+}
+.lyric-motion-outgoing *, .lyric-motion-outgoing button { pointer-events: none !important; }
+
+/* Paint Han glyphs as actual opaque text, not transparent text with a
+   background-clip mask. Only the sung-colour overlay is progressively cut.
+   Losing a compositor overlay can never hide the base Han characters. */
+.word-token .word-text.han-text,
+.word-token.now .word-text.han-text,
+.word-token.future .word-text.han-text,
+.word-token.done .word-text.han-text {
+  background: none;
+  color: var(--lyric-base);
+  -webkit-text-fill-color: currentColor;
+}
+.word-token.done .word-text.han-text { color: var(--lyric-sung); }
+.han-paint { display: inline-flex; position: relative; align-items: flex-start; }
+.han-progress-overlay {
+  display: none; position: absolute; inset: 0;
+  color: var(--lyric-sung); -webkit-text-fill-color: currentColor;
+  font: inherit; letter-spacing: inherit; white-space: inherit;
+  pointer-events: none; user-select: none;
+}
+.word-token.now .han-progress-overlay {
+  display: block;
+  clip-path: inset(0 calc(100% - var(--p, 0%)) 0 0);
+}
+.han-static-line { color: var(--lyric-base); white-space: nowrap; }
+.lyric-viewport.untimed-han { overflow-x: auto; scrollbar-width: thin; }

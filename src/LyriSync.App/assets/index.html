@@ -9,6 +9,7 @@
 </head>
 <body>
   <img id="custom-background" class="custom-background" alt="" aria-hidden="true">
+  <canvas id="background-stars" aria-hidden="true" hidden></canvas>
   <div class="ambient ambient-a" aria-hidden="true"></div>
   <div class="ambient ambient-b" aria-hidden="true"></div>
 
@@ -66,7 +67,7 @@
 
 
 
-    <section class="card timeline-card" aria-label="逐词时间轴">
+    <section id="timeline-card" class="card timeline-card" aria-label="逐词时间轴">
           <div id="word-timeline" class="word-timeline">
             <div class="timeline-empty">载入逐词歌词后，这里会显示每个词的时刻与时长。</div>
           </div>
@@ -90,6 +91,9 @@
 
           <div class="lyric-reading">
             <div id="lyric-rows" class="lyric-rows">
+              <div id="previous-line-row" class="active-line-wrap previous-line-wrap hidden" aria-hidden="true">
+                <div id="previous-line" class="active-line queued-line"></div>
+              </div>
               <div class="active-line-wrap" id="current-line-row">
                 <div id="active-line" class="active-line" aria-live="polite"></div>
                 <div id="empty-state" class="empty-state">
@@ -204,7 +208,13 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
         </button>
       </div>
-        <article class="card mode-card">
+      <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="设置分类">
+        <button id="settings-tab-appearance" type="button" role="tab" aria-selected="false" aria-controls="settings-page-appearance" data-page="appearance" tabindex="-1">外观</button>
+        <button id="settings-tab-function" type="button" role="tab" aria-selected="true" aria-controls="settings-page-function" data-page="function" tabindex="0">功能</button>
+        <button id="settings-tab-hotkeys" type="button" role="tab" aria-selected="false" aria-controls="settings-page-hotkeys" data-page="hotkeys" tabindex="-1">快捷键</button>
+      </div>
+      <div class="settings-pages">
+        <article class="card mode-card settings-page" id="settings-page-function" role="tabpanel" aria-labelledby="settings-tab-function">
           <div class="card-head">
             <span class="eyebrow">跟唱模式</span>
             <span id="mode-status" class="mode-status">自由播放</span>
@@ -234,7 +244,7 @@
           </div>
           <p id="mode-tip" class="mode-tip">自由播放：不打断 QQ 音乐。需要跟唱练习时再打开循环或句末停顿。</p>
         </article>
-      <section class="settings-appearance" aria-labelledby="appearance-heading">
+      <section class="settings-appearance settings-page hidden" id="settings-page-appearance" role="tabpanel" aria-labelledby="settings-tab-appearance">
         <h3 id="appearance-heading">外观</h3>
         <div class="appearance-colors">
           <label for="lyric-base-color">歌词颜色 <input id="lyric-base-color" type="color" value="#8d8d89"></label>
@@ -245,6 +255,14 @@
           <button id="reset-colors" class="btn-ghost" type="button">恢复默认颜色</button>
         </div>
         <div class="background-opacity-row">
+          <label for="lyric-layout-mode">歌词排布</label>
+          <select id="lyric-layout-mode">
+            <option value="1">单句 · 仅当前句</option>
+            <option value="2" selected>双句 · 当前句和下一句</option>
+            <option value="3">三句 · 上一句、当前句和下一句</option>
+          </select>
+        </div>
+        <div class="background-opacity-row">
           <label for="lyric-font-scale">歌词字号</label>
           <input id="lyric-font-scale" type="range" min="70" max="120" step="1" value="85">
           <output id="lyric-font-scale-label" for="lyric-font-scale">85%</output>
@@ -252,6 +270,8 @@
         <div class="appearance-actions">
           <button id="reset-font-scale" class="btn-ghost" type="button">恢复默认字号</button>
         </div>
+        <label class="star-option" for="timeline-visibility"><span>显示逐词时间轴</span><input type="checkbox" id="timeline-visibility" role="switch" checked></label>
+        <label class="star-option" for="star-effects"><span>星空背景特效</span><input type="checkbox" id="star-effects" role="switch"></label>
         <div class="background-opacity-row">
           <label for="picture-opacity">背景图片不透明度</label>
           <input id="picture-opacity" type="range" min="0" max="100" value="28">
@@ -265,7 +285,7 @@
         <p id="appearance-status" class="appearance-status" role="status">默认黑色底色 · 图片仅保存在本机</p>
       </section>
 
-      <section class="settings-hotkeys" aria-labelledby="hotkeys-heading">
+      <section class="settings-hotkeys settings-page hidden" id="settings-page-hotkeys" role="tabpanel" aria-labelledby="settings-tab-hotkeys">
         <h3 id="hotkeys-heading">全局快捷键</h3>
       <p class="modal-desc">点击「修改」后按下新的组合键。为避免影响平时打字，组合键需包含 Ctrl / Alt / Win，或使用 F1–F24。</p>
       <div id="capture-prev" class="capture-field">
@@ -282,9 +302,11 @@
         <button id="settings-save" class="btn-primary" type="button">保存快捷键</button>
       </div>
       </section>
+      </div>
     </div>
   </div>
 
+  <script src="starfield.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
