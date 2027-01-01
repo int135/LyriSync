@@ -10,6 +10,7 @@
 <body>
   <img id="custom-background" class="custom-background" alt="" aria-hidden="true">
   <canvas id="background-stars" aria-hidden="true" hidden></canvas>
+  <canvas id="background-snow" aria-hidden="true" hidden></canvas>
   <div class="ambient ambient-a" aria-hidden="true"></div>
   <div class="ambient ambient-b" aria-hidden="true"></div>
 
@@ -276,7 +277,7 @@
         <label class="star-option" for="timeline-visibility"><span>显示逐词时间轴</span><input type="checkbox" id="timeline-visibility" role="switch" checked></label>
         <label class="star-option" for="lyric-note-particles" title="在唱到的字或词上方弹出一枚轻盈音符，五种图形依真实时间轮流出现。"><span>音符粒子</span><input type="checkbox" id="lyric-note-particles" role="switch"></label>
         <label class="star-option" for="lyric-comet" title="唱过的词及其注音一起渐淡，整句辅助文字随播放退场，未唱的词保持可读。"><span>歌词彗星拖尾</span><input type="checkbox" id="lyric-comet" role="switch"></label>
-        <label class="star-option" for="star-effects"><span>星空背景特效</span><input type="checkbox" id="star-effects" role="switch"></label>
+        <label class="star-option" for="background-effect"><span>背景特效</span><select id="background-effect"><option value="off">关闭</option><option value="stars">星空</option><option value="snow">积雪</option></select></label>
         <div class="background-opacity-row">
           <label for="picture-opacity">背景图片不透明度</label>
           <input id="picture-opacity" type="range" min="0" max="100" value="28">
@@ -312,6 +313,7 @@
   </div>
 
   <script src="starfield.js"></script>
+  <script src="snowfield.js"></script>
   <script src="note-particles.js"></script>
   <script src="app.js"></script>
 </body>

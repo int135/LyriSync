@@ -19,7 +19,7 @@ if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
 $releaseName = "LyriSync-v$Version-win-x64"
 $publishDir = Join-Path $distRoot $releaseName
 $zipPath = Join-Path $distRoot "$releaseName.zip"
-$assetNames = @("app.js", "index.html", "style.css", "starfield.js", "note-particles.js")
+$assetNames = @("app.js", "index.html", "style.css", "starfield.js", "snowfield.js", "note-particles.js")
 
 function Assert-NewReleaseDestination {
     if ((Test-Path -LiteralPath $publishDir) -or (Test-Path -LiteralPath $zipPath)) {

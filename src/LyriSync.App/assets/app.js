@@ -67,7 +67,7 @@
     listSide: $('#lyrics-side'),
     listToggle: $('#lyrics-list-toggle'),
     customBackground: $('#custom-background'),
-    starEffects: $('#star-effects'),
+    backgroundEffect: $('#background-effect'),
     lyricComet: $('#lyric-comet'),
     lyricNoteParticles: $('#lyric-note-particles'),
     timelineVisibility: $('#timeline-visibility'),
@@ -197,7 +197,7 @@
 
   // UI preferences use their own local namespace. No host/media messages.
   const appearanceKey = 'lyrisync.ui.appearance.v1';
-  const appearanceDefaults = { base: '#8d8d89', sung: '#a9e0d6', opacity: 28, fontFamily: '', fontScale: 0.85, lines: 2, stars: false, comet: false, noteParticles: false, timeline: true };
+  const appearanceDefaults = { base: '#8d8d89', sung: '#a9e0d6', opacity: 28, fontFamily: '', fontScale: 0.85, lines: 2, backgroundEffect: 'off', comet: false, noteParticles: false, timeline: true };
   let appearance = { ...appearanceDefaults };
   let pictureUrl = null;
   let pictureRevision = 0;
@@ -234,6 +234,7 @@
     cancelRowMotion();
     measureFocusLayout();
     window.requestAnimationFrame(measureFocusLayout);
+    syncListWave(true);
   }
 
   function updateLocalFonts(message) {
@@ -261,7 +262,9 @@
         appearance.opacity = Math.round(clamp(saved.opacity, 0, 100));
       }
       appearance.fontFamily = validFontName(saved.fontFamily) ? saved.fontFamily : '';
-      appearance.stars = saved.stars === true;
+      const legacyBackground = !['off', 'stars', 'snow'].includes(saved.backgroundEffect);
+      appearance.backgroundEffect = legacyBackground
+        ? (saved.stars === true ? 'stars' : 'off') : saved.backgroundEffect;
       appearance.comet = saved.comet === true;
       appearance.noteParticles = saved.noteParticles === true;
       appearance.timeline = saved.timeline !== false;
@@ -269,6 +272,8 @@
       if (typeof saved.fontScale === 'number' && Number.isFinite(saved.fontScale)) {
         appearance.fontScale = Math.round(clamp(saved.fontScale, 0.7, 1.2) * 100) / 100;
       }
+      // Migrate the old boolean once, after reading all established preferences.
+      if (legacyBackground && typeof saved.stars === 'boolean') saveAppearance();
     } catch { /* Storage is optional. */ }
   }
 
@@ -311,8 +316,15 @@
     window.LyriSyncNoteParticles?.setEnabled(appearance.noteParticles);
     dom.lyricComet.checked = appearance.comet;
     document.body.classList.toggle('lyric-comet', appearance.comet);
-    dom.starEffects.checked = appearance.stars;
-    window.LyriSyncStarfield?.setEnabled(appearance.stars);
+    dom.backgroundEffect.value = appearance.backgroundEffect;
+    // Stop the old effect before enabling the other, never run both.
+    if (appearance.backgroundEffect === 'stars') {
+      window.LyriSyncSnow?.setEnabled(false);
+      window.LyriSyncStarfield?.setEnabled(true);
+    } else {
+      window.LyriSyncStarfield?.setEnabled(false);
+      window.LyriSyncSnow?.setEnabled(appearance.backgroundEffect === 'snow');
+    }
     dom.lyricLayoutMode.value = String(appearance.lines);
     if (dom.lyricRows.dataset.lines !== String(appearance.lines)) {
       cancelRowMotion();
@@ -457,6 +469,7 @@
     dom.listToggle.setAttribute('aria-expanded', String(!listCollapsed));
     dom.listToggle.title = listCollapsed ? '展开歌词列表' : '收起歌词列表';
     dom.listToggle.setAttribute('aria-label', dom.listToggle.title);
+    syncListWave(true);
     if (!listCollapsed) {
       // Recenter the currently playing row after the side track regains width.
       window.requestAnimationFrame(() => scrollSentenceIntoView(state.activeSentence, { force: true, immediate: true }));
@@ -1127,6 +1140,7 @@
     listPlaceholder.textContent = '逐词歌词会自动同步到这里';
     dom.sentenceList.appendChild(listPlaceholder);
     dom.sentenceCount.textContent = '0 句';
+    syncListWave(true);
     renderTimeline(null);
     dom.lineCounter.textContent = '— / —';
     dom.loopBadge.classList.add('hidden');
@@ -1138,8 +1152,10 @@
   function syncBilingualClass() {
     const hasSecondary = !!(lyrics && matchesTrack(lyricsIdentity) && lyrics.hasSecondary);
     const visible = hasSecondary && !!state.bilingualEnabled;
-    if (document.body.classList.contains('is-bilingual') !== visible) cancelRowMotion();
+    const changed = document.body.classList.contains('is-bilingual') !== visible;
+    if (changed) cancelRowMotion();
     document.body.classList.toggle('is-bilingual', visible);
+    if (changed) syncListWave(true);
   }
 
   function syncLyricsView() {
@@ -1979,6 +1995,7 @@
       empty.textContent = '逐词歌词会自动同步到这里';
       dom.sentenceList.appendChild(empty);
       dom.sentenceCount.textContent = '0 句';
+      syncListWave(true);
       return;
     }
 
@@ -2010,7 +2027,11 @@
         copy.appendChild(secondary);
       }
       copy.appendChild(time);
-      row.append(number, copy);
+      const wave = document.createElement('span');
+      wave.className = 'row-wave';
+      wave.setAttribute('aria-hidden', 'true');
+      for (let i = 0; i < 7; i++) wave.appendChild(document.createElement('i'));
+      row.append(number, copy, wave);
       row.addEventListener('click', () => {
         if (hasReadyLyrics() && identity === lyricsIdentity) sendForTrack({ type: 'seekSentence', index }, identity);
       });
@@ -2020,6 +2041,7 @@
     dom.sentenceList.appendChild(fragment);
     dom.sentenceCount.textContent = `${lyrics.sentences.length} 句`;
     updateSentenceListHighlight(true);
+    syncListWave(true);
   }
 
 
@@ -2093,6 +2115,11 @@
       const isActive = index === active;
       row.classList.toggle('active', isActive);
       row.classList.toggle('loop-target', index === loop);
+      const distance = active >= 0 ? Math.abs(index - active) : Infinity;
+      const taper = distance === 1 ? 'near' : distance === 2 ? 'far' : '';
+      if (taper) {
+        if (row.dataset.wave !== taper) row.dataset.wave = taper;
+      } else if (row.hasAttribute('data-wave')) row.removeAttribute('data-wave');
       if (isActive) row.setAttribute('aria-current', 'true');
       else row.removeAttribute('aria-current');
     });
@@ -2107,6 +2134,102 @@
 
   }
 
+
+  // A single synthetic visual phase for the seven bars in the actual
+  // current row. Other rows use their fixed CSS shapes; there is no audio data,
+  // full-height canvas or independent per-row timer.
+  const listWave = {
+    row: null, bars: [], track: '', visible: false,
+    raf: 0, lastFrame: 0, lastPaint: 0, phase: 0,
+  };
+
+  function stopListWave() {
+    if (listWave.raf) window.cancelAnimationFrame(listWave.raf);
+    listWave.raf = 0;
+    listWave.lastFrame = 0;
+    listWave.lastPaint = 0;
+  }
+
+  function settleListWave() {
+    for (const bar of listWave.bars) {
+      if (bar.style.getPropertyValue('--wave-pulse')) bar.style.removeProperty('--wave-pulse');
+    }
+  }
+
+  function currentWaveVisible() {
+    const row = listWave.row;
+    if (!row || listCollapsed || document.hidden) return false;
+    const box = row.getBoundingClientRect();
+    const viewport = dom.sentenceList.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && viewport.width > 0 && viewport.height > 0 &&
+      box.bottom > viewport.top && box.top < viewport.bottom;
+  }
+
+  function mayAnimateListWave() {
+    return !!listWave.row && listWave.bars.length === 7 && listWave.visible &&
+      !listCollapsed && !document.hidden && !reduceMotion() &&
+      state.connected && state.playing && !state.countdownActive && !state.loopReplayPending;
+  }
+
+  function paintListWave(now) {
+    const phase = listWave.phase;
+    for (let i = 0; i < listWave.bars.length; i++) {
+      // Adjacent bars share a flowing phase with a small offset. The fixed
+      // original tapered shape stays recognizable at all points in its cycle.
+      const ripple = .87 + .16 * Math.sin(phase * 1.45 - i * .76) +
+        .05 * Math.sin(phase * .86 + i * .46);
+      const scale = clamp(ripple, .72, i === 3 ? 1 : 1.13).toFixed(3);
+      const bar = listWave.bars[i];
+      if (bar.style.getPropertyValue('--wave-pulse') !== scale) bar.style.setProperty('--wave-pulse', scale);
+    }
+    listWave.lastPaint = now;
+  }
+
+  function listWaveFrame(now) {
+    listWave.raf = 0;
+    if (!mayAnimateListWave()) { stopListWave(); return; }
+    const dt = listWave.lastFrame ? clamp(now - listWave.lastFrame, 0, 80) : 0;
+    listWave.lastFrame = now;
+    listWave.phase += dt * .0054;
+    if (!listWave.lastPaint || now - listWave.lastPaint >= 30) paintListWave(now);
+    listWave.raf = window.requestAnimationFrame(listWaveFrame);
+  }
+
+  function syncListWave(layoutChanged = false) {
+    const track = state.trackGeneration + '|' + state.trackKey;
+    const row = hasReadyLyrics() ? sentenceRows[state.activeSentence] || null : null;
+    const changed = track !== listWave.track || row !== listWave.row;
+    if (changed) {
+      // The previous row has already lost its current styling. Remove its
+      // visual scale so its one-shot transition settles back to a fixed shape.
+      stopListWave();
+      settleListWave();
+      if (track !== listWave.track) listWave.phase = 0;
+      listWave.track = track;
+      listWave.row = row;
+      listWave.bars = row ? [...row.querySelectorAll('.row-wave i')] : [];
+    }
+    if (changed || layoutChanged) listWave.visible = currentWaveVisible();
+    if (reduceMotion()) settleListWave();
+    if (!mayAnimateListWave()) { stopListWave(); return; }
+    if (!listWave.raf) {
+      listWave.lastFrame = performance.now();
+      listWave.raf = window.requestAnimationFrame(listWaveFrame);
+    }
+  }
+
+  function bindListWave() {
+    dom.sentenceList.addEventListener('scroll', () => syncListWave(true), { passive: true });
+    document.addEventListener('visibilitychange', () => syncListWave(true));
+    window.addEventListener('resize', () => syncListWave(true), { passive: true });
+    window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', () => syncListWave(true));
+    if (typeof ResizeObserver === 'function') {
+      const resize = new ResizeObserver(() => syncListWave(true));
+      resize.observe(dom.sentenceList);
+    }
+    window.addEventListener('pagehide', stopListWave);
+    window.addEventListener('pageshow', () => syncListWave(true));
+  }
 
   // Dragging previews only the slider and elapsed label. A single committed
   // request carries the original track identity and duration; host state wins.
@@ -2338,6 +2461,7 @@
 
     syncLyricsView();
     updateSentenceListHighlight();
+    syncListWave();
     const replayRestarted = state.loopReplayEpoch !== previousReplayEpoch;
     if (replayRestarted) resetLoopPresentation();
     syncLyricBrowse();
@@ -2921,6 +3045,7 @@
     dom.activeLineWrap.addEventListener('wheel', handleLyricWheel, { passive: false });
     bindProgressSlider();
     dom.listToggle.addEventListener('click', toggleList);
+    bindListWave();
     dom.sentenceList.addEventListener('wheel', postponeListFollow, { passive: true });
     dom.sentenceList.addEventListener('pointerdown', () => { listPointerActive = true; postponeListFollow(); });
     const releaseListPointer = () => {
@@ -2984,8 +3109,10 @@
           Number.isFinite(visualClock.lastPaint)) updateWordProgress(visualClock.lastPaint);
       saveAppearance();
     });
-    dom.starEffects.addEventListener('change', () => {
-      appearance.stars = dom.starEffects.checked;
+    dom.backgroundEffect.addEventListener('change', () => {
+      const selected = dom.backgroundEffect.value;
+      if (!['off', 'stars', 'snow'].includes(selected)) return;
+      appearance.backgroundEffect = selected;
       applyAppearance();
       saveAppearance();
     });
