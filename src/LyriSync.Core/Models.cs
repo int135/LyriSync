@@ -60,8 +60,12 @@ public sealed class LyricSentence
     public string PlainText { get; set; } = "";
     public string Script { get; set; } = "other";
     public bool IsCredit { get; set; }
-    /// <summary>Second display line (Chinese translation or Cantonese romanization).</summary>
+    /// <summary>Legacy single companion projection; translation takes precedence.</summary>
     public string SecondaryText { get; set; } = "";
+    public string TranslationText { get; set; } = "";
+    public string RomanizationText { get; set; } = "";
+    /// <summary>Reading tokens with their supplied times, never synthesized from original words.</summary>
+    public List<LyricToken> RomanizationTokens { get; set; } = new();
     public List<LyricToken> Tokens { get; set; } = new();
 }
 
@@ -78,9 +82,15 @@ public sealed class LyricsDocument
     /// <summary>translation or romanization; empty when the song has no companion line.</summary>
     public string SecondaryKind { get; set; } = "";
     public string SecondaryLabel { get; set; } = "";
-    public bool HasSecondary => Sentences.Any(sentence => !string.IsNullOrWhiteSpace(sentence.SecondaryText));
+    public string TranslationLabel { get; set; } = "";
+    public string RomanizationLabel { get; set; } = "";
+    public bool HasSecondary => Sentences.Any(sentence => !string.IsNullOrWhiteSpace(sentence.SecondaryText)
+        || !string.IsNullOrWhiteSpace(sentence.TranslationText) || !string.IsNullOrWhiteSpace(sentence.RomanizationText));
     public List<LyricSentence> Sentences { get; set; } = new();
     public int WordCount { get; set; }
+    // At most one already-supplied alternate derived track while waiting for an
+    // original. Internal only: never part of the UI payload or saved settings.
+    internal List<LyricsDocument> PendingDerived { get; } = new();
 }
 
 /// <summary>A lyric candidate extracted from one &lt;QrcInfos&gt; block.</summary>

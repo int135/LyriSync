@@ -786,12 +786,6 @@ svg {
   background: rgba(255, 187, 102, 0.11);
 }
 
-.badge-plain {
-  color: #9ddff3;
-  border: 1px solid rgba(94, 231, 255, 0.15);
-  background: rgba(94, 231, 255, 0.07);
-}
-
 .badge-variant {
   color: #ffd8a8;
   border: 1px solid rgba(255, 187, 102, 0.22);
@@ -2116,7 +2110,7 @@ kbd {
 
 /* Compact monochrome shell. Existing lyric and host-state classes remain intact. */
 :root {
-  --bg: #080808;
+  --bg: #000000;
   --panel: #111111;
   --panel-border: #262626;
   --text: #eeeeec;
@@ -2144,7 +2138,7 @@ body::before, .ambient { display: none; }
 .eyebrow, .hint { color: var(--faint); font-size: 11px; letter-spacing: .04em; }
 .line-counter, .timecode { color: #969692; }
 .badge { height: 21px; font-weight: 600; }
-.badge-violet, .badge-amber, .badge-plain, .badge-variant { border: 1px solid #323532; color: var(--muted); background: #171917; }
+.badge-violet, .badge-amber, .badge-variant { border: 1px solid #323532; color: var(--muted); background: #171917; }
 .badge-violet, .badge-amber { color: var(--cyan); }
 
 /* Above the reading area: an intrinsic-width word strip whose first/last
@@ -2388,8 +2382,7 @@ kbd { color: var(--muted); background: #151515; }
 /* Current and neighboring lyric rows move as a group only on adjacent changes. */
 .lyric-reading { overflow-anchor: none; scrollbar-width: none; }
 .lyric-reading .line-preview { min-height: 26px; }
-.lyric-reading .peek-label, .lyric-reading .secondary-label,
-#script-badge, #variant-badge { display: none !important; }
+.lyric-reading .peek-label, .lyric-reading .secondary-label { display: none !important; }
 .peek-stack { min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: center; }
 .line-preview .peek-text { overflow: hidden; text-overflow: ellipsis; }
 .peek-secondary { overflow: hidden; text-overflow: ellipsis; color: #696966; font-size: 11px; }
@@ -2496,6 +2489,7 @@ body:not(.is-bilingual) .browse-secondary { display: none; }
   font-size: 11.5px;
   line-height: 1.45;
   padding: 1px 6px;
+  transform: translateX(var(--liaison-offset, 0px));
 }
 .lyric-reading .word-meta .aligned-romanization {
   color: #b7b7b1;
@@ -2676,7 +2670,18 @@ body.is-bilingual .lyric-reading .active-line.is-zh .word-token.has-aligned-roma
 .lyric-rows[data-lines="3"] > .previous-line-wrap,
 .lyric-rows[data-lines="3"] > .next-line-wrap { opacity: .72; }
 .lyric-rows[data-lines="3"] .queued-line { zoom: 1; width: 100%; }
-#lyric-layout-mode {
+/* Fit the real full-layer three-line group only when its natural height
+   exceeds the reading area. Preserve equal relative type sizes and all rows. */
+.lyric-rows[data-lines="3"].three-compact { gap: 2px; }
+.lyric-rows[data-lines="3"].three-compact .previous-line-wrap { bottom: calc(100% + 2px); }
+.lyric-rows[data-lines="3"].three-compact > .active-line-wrap .active-line {
+  zoom: var(--three-fit, 1); width: auto; padding: 1px 0;
+}
+.lyric-rows[data-lines="3"].three-compact .lyric-strip { padding: 1px 0; }
+.lyric-rows[data-lines="3"].three-compact .active-line .word-meta { margin-top: 4px; gap: 2px; }
+.lyric-rows[data-lines="3"].three-compact .active-secondary { margin-top: 2px; }
+
+#lyric-layout-mode, #lyric-font-family {
   margin-left: auto; font: inherit; color: var(--text); background: #191919;
   border: 1px solid #414141; padding: 4px 8px; border-radius: 5px;
 }
@@ -2766,3 +2771,37 @@ body.is-bilingual .lyric-reading .active-line.is-zh .word-token.has-aligned-roma
 /* Hide only the reading pane chrome; leave scrolling and wheel previews enabled. */
 .lyric-reading::-webkit-scrollbar,
 .lyric-viewport.untimed-han::-webkit-scrollbar { display: none; }
+
+/* Opacity reveals the user's wallpaper; both lyric ink and its annotations fade
+   without changing their boxes, timing controls or upcoming/preview lines. */
+body.lyric-comet .lyric-rows .word-token > :is(.word-row, .word-meta) { opacity: var(--comet-alpha, 1); }
+body.lyric-comet .lyric-rows .word-token:focus-visible > :is(.word-row, .word-meta) { opacity: 1; }
+body.lyric-comet .lyric-rows :is(.active-secondary, .han-static-line, .token-punct) {
+  opacity: var(--comet-line-alpha, 1);
+}
+body.lyric-comet .lyric-rows .active-secondary.is-translation {
+  opacity: var(--comet-translation-alpha, var(--comet-line-alpha, 1));
+}
+@media (prefers-reduced-motion: no-preference) {
+  body.lyric-comet .lyric-rows .word-token.now > .word-row {
+    filter: drop-shadow(0 0 3px color-mix(in srgb, var(--lyric-sung) 25%, transparent));
+  }
+}
+
+/* Apply the optional family to lyric ink only. Annotation, meta and UI fonts keep their own stacks. */
+#lyric-font-family { min-width: 0; max-width: 68%; }
+body.custom-lyric-font :is(.lyric-rows .word-row, .lyric-rows .token-punct,
+  .browse-primary, .row-text, .appearance-sample, .seg-word),
+body.custom-lyric-font .lyric-translation {
+  font-family: var(--local-lyric-family), var(--display);
+}
+
+/* An independent decorative overlay, never a member of the lyric/timing layout.
+   It follows the media clock, rather than launching free-running animation. */
+.lyric-note-particle {
+  position: fixed; left: 0; top: 0; width: 24px; height: 24px;
+  z-index: 3; pointer-events: none; user-select: none; transform-origin: 50% 50%;
+  overflow: visible; filter: drop-shadow(0 1px 1px rgba(0,0,0,.28));
+}
+.lyric-note-particle[hidden], .lyric-reading.is-browsing > .lyric-note-particle { display: none !important; }
+@media (prefers-reduced-motion: reduce) { .lyric-note-particle { display: none !important; } }

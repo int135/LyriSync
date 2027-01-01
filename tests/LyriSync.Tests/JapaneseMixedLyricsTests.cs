@@ -111,4 +111,18 @@ public class JapaneseMixedLyricsTests
         Assert.Same(old, LyricsRefresh.Choose(old, derived));
         Assert.Same(old, LyricsRefresh.Choose(derived, old));
     }
+
+    [Fact]
+    public void Filename_metadata_filters_title_and_japanese_credit_rows()
+    {
+        const string data =
+            "[0,350]Song Title - Artist Name\n" +
+            "[350,300]詞：Writer\n" +
+            "[700,300]曲：Composer\n" +
+            "[1100,600]かな";
+        var candidate = new LyricsCandidate("Song Title", "Artist Name", "Album", data, "unit", "original");
+        var doc = LyricsSelector.Select(new[] { candidate }, "Song Title", "Artist Name")!;
+        Assert.Single(doc.Sentences);
+        Assert.Equal("かな", doc.Sentences[0].PlainText);
+    }
 }

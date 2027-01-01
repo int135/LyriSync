@@ -23,7 +23,7 @@ public static partial class QrcParser
         @"^(?:\s*[\[（(【]?\s*)?(?:" +
         @"lyrics?\s+by|composed\s+by|written\s+by|arranged\s+by|produced\s+by|music\s+by|" +
         @"mixed\s+by|mastered\s+by|recorded\s+by|engineer(?:ed)?\s+by|" +
-        @"作词|作曲|编曲|制作人|监制|混音|母带|录音|和声|吉他|贝斯|鼓|键盘|弦乐|编写|出品|发行|策划|统筹|企划|营销|版权|词\s*[:：]|曲\s*[:：]|" +
+        @"作词|作詞|作曲|编曲|編曲|制作人|製作人|监制|監製|混音|母带|母帶|录音|錄音|和声|和聲|吉他|贝斯|貝斯|鼓|键盘|鍵盤|弦乐|弦樂|编写|編寫|出品|发行|發行|策划|策劃|统筹|統籌|企划|企劃|营销|營銷|版权|版權|词\s*[:：]|詞\s*[:：]|曲\s*[:：]|" +
         @"以下音译|音译标注)" +
         @"",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -82,10 +82,18 @@ public static partial class QrcParser
         return result;
     }
 
-    public static LyricsDocument ParseContent(string content, string source = "")
+    public static LyricsDocument ParseContent(
+        string content, string source = "", string titleOverride = "", string artistOverride = "",
+        string albumOverride = "")
     {
         content = content.TrimStart('\uFEFF');
         var (title, artist, album) = ParseMetadata(content);
+        // Cache filenames can carry reliable metadata when the QRC header has a
+        // generic compilation artist or empty fields. Use it for header/credit
+        // filtering and matching while keeping the supplied content intact.
+        if (!string.IsNullOrWhiteSpace(titleOverride)) title = titleOverride;
+        if (!string.IsNullOrWhiteSpace(artistOverride)) artist = artistOverride;
+        if (!string.IsNullOrWhiteSpace(albumOverride)) album = albumOverride;
         var sentences = new List<LyricSentence>();
         foreach (var rawLine in content.Split('\n'))
         {

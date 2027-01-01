@@ -133,12 +133,15 @@ internal sealed class QrcCacheReader
     {
         try
         {
-            if (document.Variant != "original" || (document.HasSecondary && document.SecondaryKind == "translation")) return;
+            if (document.Variant != "original") return;
+            var japanese = BilingualLyrics.ContainsJapanese(document);
+            if (document.HasSecondary && !japanese) return;
             var directory = FindCacheDirectory();
             if (directory is null) return;
             var entries = CollectEntries(directory, title, artist, album, durationMs, cancellationToken);
             AttachCompanion(document, entries, cancellationToken);
-            if (document.HasSecondary) return;
+            if (document.HasSecondary &&
+                (!japanese || document.Sentences.Any(s => !string.IsNullOrWhiteSpace(s.RomanizationText)))) return;
 
             // SMTC can briefly publish the previous track's duration while title/artist are
             // already current. Strict duration matching would then hide an existing companion
@@ -160,20 +163,24 @@ internal sealed class QrcCacheReader
     private static void AttachCompanion(
         LyricsDocument document, IReadOnlyList<CacheEntry> entries, CancellationToken cancellationToken)
     {
-        if (document.Variant != "original" || (document.HasSecondary && document.SecondaryKind == "translation")) return;
+        if (document.Variant != "original") return;
+        var japanese = BilingualLyrics.ContainsJapanese(document);
+        if (!japanese && document.HasSecondary && document.SecondaryKind == "translation") return;
 
         // Prefer a real translation when QQ Music has one (English songs almost always
-        // take this path). For Cantonese originals this is usually absent, and the
-        // _qmRoma file below supplies the second line instead.
+        // take this path). Japanese songs can carry both a translation and a supplied
+        // reading, so a successful translation must not stop the reading lookup.
         var translation = entries.Where(entry => entry.Kind == "qmts")
             .OrderByDescending(entry => entry.Score).FirstOrDefault();
-        if (translation is not null &&
+        var translated = translation is not null &&
             TryDecryptEntry(translation, out var translationText, cancellationToken) &&
             BilingualLyrics.FromTranslationLrc(translationText) is { } translationCompanion &&
-            BilingualLyrics.Apply(document, translationCompanion) > 0)
-            return;
+            BilingualLyrics.Apply(document, translationCompanion) > 0;
+        if (translated && !japanese) return;
 
-        if (document.HasSecondary || !BilingualLyrics.LooksLikeHanOriginal(document)) return;
+        if (!japanese && document.HasSecondary) return;
+        if (japanese && document.Sentences.Any(s => !string.IsNullOrWhiteSpace(s.RomanizationText))) return;
+        if (!japanese && !BilingualLyrics.LooksLikeHanOriginal(document)) return;
         var romanization = entries.Where(entry => entry.Kind == "qmroma")
             .OrderByDescending(entry => entry.Score).FirstOrDefault();
         if (romanization is null ||

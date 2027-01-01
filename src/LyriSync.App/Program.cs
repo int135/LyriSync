@@ -4,11 +4,14 @@ namespace LyriSync.App;
 
 internal static class Program
 {
+#if DEBUG
     public static string? DebugBrowserArguments { get; private set; }
+#endif
 
     [STAThread]
     private static void Main(string[] args)
     {
+#if DEBUG
         // Developer hook: lets a local QA harness attach through Chrome DevTools Protocol.
         // Normal launches never set this, so the WebView is not exposed on a debug port.
         var debugPortArg = args.FirstOrDefault(
@@ -18,6 +21,7 @@ internal static class Program
             DebugBrowserArguments = $"--remote-debugging-port={debugPort}";
         }
 
+#endif
         using var mutex = new Mutex(true, @"Local\LyriSync.SingleInstance", out var createdNew);
         if (!createdNew)
         {

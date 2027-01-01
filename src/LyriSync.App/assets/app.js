@@ -40,7 +40,6 @@
     loopBadge: $('#loop-badge'),
     pauseBadge: $('#pause-badge'),
     pauseBadgeSeconds: $('#pause-badge-seconds'),
-    scriptBadge: $('#script-badge'),
     variantBadge: $('#variant-badge'),
     nextLine: $('#next-line'),
     nextLineRow: $('#next-line-row'),
@@ -49,6 +48,7 @@
     previousLine: $('#previous-line'),
     previousLineRow: $('#previous-line-row'),
     lyricLayoutMode: $('#lyric-layout-mode'),
+    lyricFontFamily: $('#lyric-font-family'),
     lyricRows: $('#lyric-rows'),
     activeLine: $('#active-line'),
     emptyState: $('#empty-state'),
@@ -68,6 +68,8 @@
     listToggle: $('#lyrics-list-toggle'),
     customBackground: $('#custom-background'),
     starEffects: $('#star-effects'),
+    lyricComet: $('#lyric-comet'),
+    lyricNoteParticles: $('#lyric-note-particles'),
     timelineVisibility: $('#timeline-visibility'),
     timelineCard: $('#timeline-card'),
     baseColor: $('#lyric-base-color'),
@@ -127,6 +129,7 @@
     playbackRate: null,
     durationMs: 0,
     trackKey: '',
+    trackGeneration: null,
     lyricsStatus: 'idle',
     lyricsNote: null,
     lyricsSource: '',
@@ -169,9 +172,13 @@
 
   let state = { ...defaultState, hotkeys: { ...defaultHotkeys } };
   let lyrics = null;
+  let lyricsIdentity = null;
+  let pendingLyricMessage = null;
+  let emptyPreviewSentence = null;
   let activeRenderKey = null;
   let emptyKind = null;
   let wordEls = new Map();
+  const previousCometWords = new Map();
   let timelineEls = new Map();
   let sentenceRows = [];
   let lastListHighlightKey = null;
@@ -190,13 +197,59 @@
 
   // UI preferences use their own local namespace. No host/media messages.
   const appearanceKey = 'lyrisync.ui.appearance.v1';
-  const appearanceDefaults = { base: '#8d8d89', sung: '#a9e0d6', opacity: 28, fontScale: 0.85, lines: 2, stars: false, timeline: true };
+  const appearanceDefaults = { base: '#8d8d89', sung: '#a9e0d6', opacity: 28, fontFamily: '', fontScale: 0.85, lines: 2, stars: false, comet: false, noteParticles: false, timeline: true };
   let appearance = { ...appearanceDefaults };
   let pictureUrl = null;
   let pictureRevision = 0;
   let pictureBusy = false;
   let listCollapsed = false;
   let settingsTrigger = null;
+
+  let localFontFamilies = new Set();
+  let appliedFontFamily = '';
+  let fontInventoryPending = false;
+
+  function validFontName(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 128
+      && value.trim() !== '' && value[0] !== '@' && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+  }
+
+  function requestLocalFonts() {
+    if (!webview || fontInventoryPending) return;
+    fontInventoryPending = true;
+    try { webview.postMessage({ type: 'requestLocalFonts' }); }
+    catch { fontInventoryPending = false; }
+  }
+
+  function applyLocalFont() {
+    const name = localFontFamilies.has(appearance.fontFamily) ? appearance.fontFamily : '';
+    dom.lyricFontFamily.value = name;
+    if (appliedFontFamily === name) return;
+    appliedFontFamily = name;
+    const style = document.documentElement.style;
+    if (name) style.setProperty('--local-lyric-family', JSON.stringify(name));
+    else style.removeProperty('--local-lyric-family');
+    document.body.classList.toggle('custom-lyric-font', Boolean(name));
+    // Width/ascenders may change; keep the current playback clock and token index.
+    cancelRowMotion();
+    measureFocusLayout();
+    window.requestAnimationFrame(measureFocusLayout);
+  }
+
+  function updateLocalFonts(message) {
+    fontInventoryPending = false;
+    if (message.available !== true || !Array.isArray(message.families)) return;
+    localFontFamilies = new Set(message.families.filter(validFontName));
+    const options = document.createDocumentFragment();
+    options.appendChild(new Option('系统默认', ''));
+    for (const name of localFontFamilies) options.appendChild(new Option(name, name));
+    dom.lyricFontFamily.replaceChildren(options);
+    if (appearance.fontFamily && !localFontFamilies.has(appearance.fontFamily)) {
+      appearance.fontFamily = '';
+      saveAppearance();
+    }
+    applyLocalFont();
+  }
 
   function readAppearance() {
     try {
@@ -207,7 +260,10 @@
       if (typeof saved.opacity === 'number' && Number.isFinite(saved.opacity)) {
         appearance.opacity = Math.round(clamp(saved.opacity, 0, 100));
       }
+      appearance.fontFamily = validFontName(saved.fontFamily) ? saved.fontFamily : '';
       appearance.stars = saved.stars === true;
+      appearance.comet = saved.comet === true;
+      appearance.noteParticles = saved.noteParticles === true;
       appearance.timeline = saved.timeline !== false;
       if ([1, 2, 3].includes(saved.lines)) appearance.lines = saved.lines;
       if (typeof saved.fontScale === 'number' && Number.isFinite(saved.fontScale)) {
@@ -226,7 +282,9 @@
     style.setProperty('--lyric-base', appearance.base);
     style.setProperty('--lyric-sung', appearance.sung);
     style.setProperty('--picture-opacity', String(appearance.opacity / 100));
-    style.setProperty('--lyric-font-scale', String(appearance.fontScale));
+    const scale = String(appearance.fontScale);
+    const lyricScaleChanged = style.getPropertyValue('--lyric-font-scale') !== scale;
+    style.setProperty('--lyric-font-scale', scale);
     dom.baseColor.value = appearance.base;
     dom.sungColor.value = appearance.sung;
     dom.pictureOpacity.value = String(appearance.opacity);
@@ -237,11 +295,22 @@
     if (timelineChanged) {
       cancelRowMotion();
       measureFocusLayout();
-      lastTimelineWord = null;
-      if (appearance.timeline && !state.loopReplayPending && visualClock.identity === visualIdentity()) {
-        updateWordProgress(visualClock.value);
+      if (appearance.timeline) {
+        const sentence = hasReadyLyrics() ? lyrics.sentences[state.activeSentence] : null;
+        renderTimeline(sentence || null);
+        if (!state.loopReplayPending && sentence) {
+          const position = visualClock.identity === visualIdentity()
+            ? visualClock.value : Number(state.positionMs) || 0;
+          updateWordProgress(position);
+        }
+      } else {
+        clearTimeline();
       }
     }
+    dom.lyricNoteParticles.checked = appearance.noteParticles;
+    window.LyriSyncNoteParticles?.setEnabled(appearance.noteParticles);
+    dom.lyricComet.checked = appearance.comet;
+    document.body.classList.toggle('lyric-comet', appearance.comet);
     dom.starEffects.checked = appearance.stars;
     window.LyriSyncStarfield?.setEnabled(appearance.stars);
     dom.lyricLayoutMode.value = String(appearance.lines);
@@ -253,6 +322,7 @@
     }
     dom.lyricFontScale.value = String(Math.round(appearance.fontScale * 100));
     setText(dom.lyricFontScaleLabel, Math.round(appearance.fontScale * 100) + '%');
+    if (lyricScaleChanged) measureFocusLayout();
   }
 
   function openPictureDb() {
@@ -409,6 +479,48 @@
     element.classList.toggle(className, !!on);
   }
 
+  function setAttribute(element, name, value) {
+    if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+  }
+
+  function setTitle(element, title) {
+    if (element.title !== title) element.title = title;
+  }
+
+  function setDisabled(element, disabled) {
+    if (element.disabled !== disabled) element.disabled = disabled;
+  }
+
+  function trackIdentity(source = state) {
+    return {
+      trackKey: source.trackKey || '',
+      trackGeneration: source.trackGeneration ?? null,
+      durationMs: Math.max(0, Number(source.durationMs) || 0),
+    };
+  }
+
+  function sameTrackIdentity(identity) {
+    if (!identity || identity.trackKey !== state.trackKey) return false;
+    return identity.trackGeneration == null || state.trackGeneration == null ||
+      identity.trackGeneration === state.trackGeneration;
+  }
+
+  function matchesTrack(identity) {
+    return !!state.connected && sameTrackIdentity(identity);
+  }
+
+  function olderTrack(identity) {
+    return identity.trackGeneration != null && state.trackGeneration != null &&
+      identity.trackGeneration < state.trackGeneration;
+  }
+
+  function sendForTrack(message, identity = trackIdentity()) {
+    if (!matchesTrack(identity) || !identity.trackKey) return;
+    // Duration may only become available after lyrics have arrived. It is safe
+    // to use the latest authoritative duration after matching the track.
+    send({ ...message, ...trackIdentity() });
+  }
+
   function formatTime(ms) {
     const total = Math.max(0, Math.floor(ms / 1000));
     const minutes = Math.floor(total / 60);
@@ -428,7 +540,8 @@
   }
 
   function hasReadyLyrics() {
-    return !!lyrics && state.lyricsStatus === 'ready' && lyrics.sentences.length > 0;
+    return !!lyrics && matchesTrack(lyricsIdentity) &&
+      state.lyricsStatus === 'ready' && lyrics.sentences.length > 0;
   }
 
   function selectedSentenceIndex() {
@@ -495,8 +608,8 @@
 
   function hideNextRow() {
     dom.nextLineRow.classList.add('hidden');
-    dom.nextLine.replaceChildren();
-    dom.nextLine.className = 'active-line queued-line';
+    if (dom.nextLine.hasChildNodes()) dom.nextLine.replaceChildren();
+    if (dom.nextLine.className !== 'active-line queued-line') dom.nextLine.className = 'active-line queued-line';
   }
 
   function renderQueuedSentence(sentence, compact = null) {
@@ -512,8 +625,9 @@
   function renderPreviousRow(active) {
     const sentence = appearance.lines === 3 && hasReadyLyrics() && active > 0
       ? lyrics.sentences[active - 1] : null;
-    if (sentence) renderSentenceLine(dom.previousLine, sentence, { interactive: false, compact: false });
-    else dom.previousLine.replaceChildren();
+    previousCometWords.clear();
+    if (sentence) renderSentenceLine(dom.previousLine, sentence, { interactive: false, compact: false, wordMap: previousCometWords });
+    else if (dom.previousLine.hasChildNodes()) dom.previousLine.replaceChildren();
     dom.previousLineRow.classList.toggle('hidden', !sentence);
   }
 
@@ -592,21 +706,37 @@
     if (dualProfileSource !== lyrics || !dualProfile) {
       dualProfileSource = lyrics;
       let ipaRows = 0;
+      let bothTracks = false;
+      let twoFullRows = false;
       for (const sentence of lyrics?.sentences || []) {
-        for (const token of sentence.tokens || []) {
+        const words = (sentence.tokens || []).filter(t => t.kind === 'word');
+        const both = !!getTranslationText(sentence) && !!getRomanizationText(sentence);
+        if (both) {
+          bothTracks = true;
+          if (!getAlignedRomanization(sentence, words)) twoFullRows = true;
+        }
+        for (const token of words) {
           ipaRows = Math.max(ipaRows, Number(!!token.ipa) + Number(!!token.weakIpa) + Number(!!token.linkToNext));
         }
       }
-      dualProfile = { ipaRows: Math.min(2, ipaRows), secondary: !!lyrics?.hasSecondary, cantonese: isCantoneseRomanization() };
+      dualProfile = { ipaRows: Math.min(2, ipaRows), secondary: !!lyrics?.hasSecondary || bothTracks,
+        cantonese: isCantoneseRomanization(), bothTracks, twoFullRows };
     }
     const scale = appearance.fontScale, w = window.innerWidth;
     const main = clamp(w * .035, 30, 49) * scale;
     let notes = dualProfile.ipaRows
       ? dualProfile.ipaRows * clamp(w * .0145, 13, 17) * scale * 1.42 + (dualProfile.ipaRows - 1) * 4 + 9 * scale : 0;
     if (dualProfile.secondary && state.bilingualEnabled) {
-      notes = Math.max(notes, dualProfile.cantonese
-        ? clamp(w * .018, 16, 21) * scale * 1.45 + 9 * scale
-        : clamp(w * .019, 18, 24) * scale * 1.6 + 4);
+      const secondaryHeight = clamp(w * .019, 18, 24) * scale * 1.6 + 4;
+      const readingHeight = clamp(w * .018, 16, 21) * scale * 1.45 + 9 * scale;
+      if (dualProfile.bothTracks) {
+        // Keep enough space for two independent annotations without shrinking
+        // or hiding either line. Actual rows still expand for larger text.
+        notes = Math.max(notes, dualProfile.twoFullRows ? secondaryHeight * 2
+          : readingHeight + secondaryHeight);
+      } else {
+        notes = Math.max(notes, dualProfile.cantonese ? readingHeight : secondaryHeight);
+      }
     }
     return Math.ceil(main * 1.14 + 8 + notes);
   }
@@ -617,12 +747,130 @@
     return transform === 'none' ? 0 : new DOMMatrixReadOnly(transform).m42;
   }
 
+  // Both elements belong to one positioned word token. Layout coordinates,
+  // unlike screen rectangles, stay valid during scroll, zoom and row motion.
+  // Keep the existing badge slot (including its size and vertical alignment).
+  function alignLiaisonBadges(line) {
+    const offsets = [];
+    for (const tag of line.querySelectorAll('.word-token .link-tag')) {
+      const token = tag.closest('.word-token');
+      const mark = token?.querySelector('.link-mark');
+      if (!mark || !tag.offsetWidth || !mark.offsetWidth) continue;
+      const center = element => {
+        let x = element.offsetWidth / 2;
+        for (let current = element; current !== token; current = current.offsetParent) {
+          if (!current) return null;
+          x += current.offsetLeft;
+        }
+        return x;
+      };
+      const arcCenter = center(mark);
+      const tagCenter = center(tag);
+      if (arcCenter === null || tagCenter === null) continue;
+      // Refine integer layout offsets with the shared, axis-aligned visual
+      // scale. The residual correction cancels fractional glyph widths and
+      // inherited zoom; horizontal scrolling/row transforms affect both alike.
+      const markRect = mark.getBoundingClientRect();
+      const tagRect = tag.getBoundingClientRect();
+      const sharedScale = token.getBoundingClientRect().width / token.offsetWidth;
+      const previous = parseFloat(tag.style.getPropertyValue('--liaison-offset')) || 0;
+      const residual = (markRect.left + markRect.width / 2) - (tagRect.left + tagRect.width / 2);
+      const offset = Number.isFinite(sharedScale) && sharedScale > 0
+        ? previous + residual / sharedScale : arcCenter - tagCenter;
+      offsets.push([tag, Math.round(offset * 100) / 100 + 'px']);
+    }
+    for (const [tag, offset] of offsets) {
+      if (tag.style.getPropertyValue('--liaison-offset') !== offset) tag.style.setProperty('--liaison-offset', offset);
+    }
+  }
+
+  function alignVisibleLiaisonBadges() {
+    for (const line of [dom.previousLine, dom.activeLine, dom.nextLine]) alignLiaisonBadges(line);
+  }
+
+  let tripleFitState = null;
+
+  function clearTripleFit() {
+    tripleFitState = null;
+    dom.lyricRows.classList.remove('three-compact');
+    if (dom.lyricRows.style.getPropertyValue('--three-fit')) dom.lyricRows.style.removeProperty('--three-fit');
+    if (dom.activeLineWrap.hasAttribute('data-three-overflow')) {
+      dom.activeLineWrap.removeAttribute('data-three-overflow');
+      dom.activeLineWrap.removeAttribute('tabindex');
+      dom.activeLineWrap.removeAttribute('aria-label');
+    }
+  }
+
+  function tripleRowExtent() {
+    const gap = parseFloat(getComputedStyle(dom.lyricRows).rowGap) || 0;
+    const visible = [dom.previousLineRow, dom.activeLinePanel, dom.nextLineRow].filter(row => row.offsetHeight);
+    const gaps = gap * Math.max(0, visible.length - 1);
+    return { height: visible.reduce((sum, row) => sum + row.getBoundingClientRect().height, gaps), gaps };
+  }
+
+  function fitTripleRows(space) {
+    const japaneseCompanions = appearance.lines === 3 && state.bilingualEnabled &&
+      [-1, 0, 1].some(delta => {
+        const sentence = lyrics?.sentences?.[state.activeSentence + delta];
+        return sentence && (sentence.script === 'ja' || /日语|Japanese|Romaji/i.test(getRomanizationLabel())) &&
+          getRomanizationText(sentence).trim() && getTranslationText(sentence).trim();
+      });
+    if (!japaneseCompanions) {
+      if (tripleFitState) clearTripleFit();
+      return { enabled: false, zoom: 1, overflow: false, fresh: false };
+    }
+    // Re-evaluate only when the real rendered rows, type or available space
+    // change. Keep the existing font scale and spacing when all layers fit.
+    const key = [dom.activeLine.firstElementChild, dom.previousLine.firstElementChild, dom.nextLine.firstElementChild,
+      dom.activeLineWrap.clientWidth, space, appearance.fontScale, appliedFontFamily, !!state.bilingualEnabled];
+    if (tripleFitState && key.every((value, i) => value === tripleFitState.key[i])) {
+      return { ...tripleFitState, fresh: false };
+    }
+    clearTripleFit();
+    let zoom = 1;
+    let extent = tripleRowExtent();
+    if (extent.height > space + .5) {
+      dom.lyricRows.classList.add('three-compact');
+      extent = tripleRowExtent();
+      // If reduced spacing still does not fit, scale every visible sentence
+      // and all its supplied reading/translation layers together, never hide a
+      // track or disproportionately shrink the previous/next sentence.
+      const floor = Math.min(1, Math.max(.58, .52 / appearance.fontScale));
+      for (let pass = 0; pass < 3 && extent.height > space + .5 && zoom > floor; pass++) {
+        const estimate = zoom * Math.max(0, space - extent.gaps) / Math.max(1, extent.height - extent.gaps);
+        zoom = Math.max(floor, Math.floor(Math.min(zoom - .01, estimate) * 1000) / 1000);
+        dom.lyricRows.style.setProperty('--three-fit', String(zoom));
+        extent = tripleRowExtent();
+      }
+    }
+    const overflow = extent.height > space + .5;
+    if (overflow) {
+      // A very small window cannot fit three legible sentences at once.
+      // Keep the complete extent scrollable using the keyboard, with no
+      // visible scrollbar or change to normal wheel-to-browse behavior.
+      dom.activeLineWrap.setAttribute('data-three-overflow', '');
+      dom.activeLineWrap.tabIndex = 0;
+      dom.activeLineWrap.setAttribute('aria-label', '歌词区域，可使用方向键上下滚动');
+    }
+    tripleFitState = { key, enabled: true, zoom, overflow };
+    return { ...tripleFitState, fresh: true };
+  }
+
   function measureFocusLayout() {
     if (rowMotion.length || !dom.activeLineWrap.classList.contains('has-focus-line') ||
-        dom.activeLineWrap.classList.contains('is-browsing')) return;
+        dom.activeLineWrap.classList.contains('is-browsing')) {
+      alignVisibleLiaisonBadges();
+      return;
+    }
     const view = dom.activeLine.querySelector('.lyric-viewport');
     const strip = view?.firstElementChild;
     if (!strip || !view.clientWidth) return;
+    const reading = dom.activeLineWrap;
+    const layout = getComputedStyle(reading);
+    const space = Math.max(0, reading.clientHeight - parseFloat(layout.paddingTop) - parseFloat(layout.paddingBottom));
+    const triple = fitTripleRows(space);
+    // Calculate badge offsets only on layout/render changes, never on paint frames.
+    alignVisibleLiaisonBadges();
     const gap = parseFloat(getComputedStyle(dom.lyricRows).rowGap) || 0;
     // Minimum slot heights keep the pair stable when one sentence has no
     // romanization or translation. Longer annotations may still use extra room.
@@ -635,10 +883,7 @@
     const ink = first.getBoundingClientRect();
     // Keep the line's layout anchor independent of the restored -2px
     // karaoke-token lift (including the 160ms intermediate positions).
-    const tokenLift = karaokeTokenLift(first);
-    const reading = dom.activeLineWrap;
-    const layout = getComputedStyle(reading);
-    const space = reading.clientHeight - parseFloat(layout.paddingTop) - parseFloat(layout.paddingBottom);
+    const tokenLift = karaokeTokenLift(first) * triple.zoom;
     // Dual lines form a single visual group. Single/triple modes retain the
     // central sung-word anchor. In dual mode reserve the next slot at the end
     // of the track too, so the last sung line does not jump.
@@ -660,15 +905,21 @@
     const prevSpace = appearance.lines === 3 && dom.previousLineRow.offsetHeight
       ? dom.previousLineRow.offsetHeight + gap : 0;
     const completeNext = dom.nextLineRow.offsetHeight ? dom.nextLineRow.getBoundingClientRect().height + gap : 0;
-    if (prevSpace + panelRect.height + completeNext <= space) nextLead = completeNext;
+    if (triple.enabled || prevSpace + panelRect.height + completeNext <= space) nextLead = completeNext;
     const upperLimit = Math.max(0, space - before - panelRect.height - nextLead);
-    const top = Math.round(clamp(center - before, Math.min(prevSpace, upperLimit), upperLimit));
+    // In a constrained triple layout the previous line must never extend above
+    // the scrollable origin. If necessary allow bottom overflow, not lost text.
+    const lower = triple.enabled ? prevSpace : Math.min(prevSpace, upperLimit);
+    const upper = Math.max(lower, upperLimit);
+    const top = triple.enabled ? Math.max(Math.ceil(lower), Math.round(clamp(center - before, lower, upper))) :
+      Math.round(clamp(center - before, lower, upper));
     dom.lyricRows.style.marginTop = top + 'px';
+    if (triple.overflow && triple.fresh) reading.scrollTop = Math.max(0, top - (center - before));
     const origin = strip.getBoundingClientRect().left;
     const marks = new Map();
     for (const [index, el] of wordEls) {
       const r = el.querySelector('.word-text').getBoundingClientRect();
-      marks.set(index, { left: r.left - origin, width: r.width });
+      marks.set(index, { left: (r.left - origin) / triple.zoom, width: r.width / triple.zoom });
     }
     focusTrack = { view, marks, width: view.clientWidth, max: Math.max(0, view.scrollWidth - view.clientWidth) };
     if (focusObserver && observedStrip !== strip) {
@@ -744,6 +995,11 @@
     ghost.dataset.lines = String(appearance.lines);
     ghost.dataset.sentenceIndex = String(index);
     ghost.style.setProperty('--dual-slot', dom.lyricRows.style.getPropertyValue('--dual-slot'));
+    if (dom.lyricRows.classList.contains('three-compact')) {
+      ghost.classList.add('three-compact');
+      const fit = dom.lyricRows.style.getPropertyValue('--three-fit');
+      if (fit) ghost.style.setProperty('--three-fit', fit);
+    }
     ghost.style.left = (item.rect.left - reading.left) + 'px';
     ghost.style.top = (item.rect.top - reading.top) + 'px';
     ghost.style.width = item.node.offsetWidth + 'px';
@@ -856,7 +1112,8 @@
     activeRenderKey = null;
     emptyKind = null;
     wordEls.clear();
-    timelineEls.clear();
+    clearTimeline();
+    emptyPreviewSentence = null;
     sentenceRows = [];
     lastListHighlightKey = null;
     lastScrolledActive = -2;
@@ -870,21 +1127,16 @@
     listPlaceholder.textContent = '逐词歌词会自动同步到这里';
     dom.sentenceList.appendChild(listPlaceholder);
     dom.sentenceCount.textContent = '0 句';
-    dom.wordTimeline.replaceChildren();
-    const placeholder = document.createElement('div');
-    placeholder.className = 'timeline-empty';
-    placeholder.textContent = '载入逐词歌词后，这里会显示每个词的时刻与时长。';
-    dom.wordTimeline.appendChild(placeholder);
+    renderTimeline(null);
     dom.lineCounter.textContent = '— / —';
     dom.loopBadge.classList.add('hidden');
     dom.pauseBadge.classList.add('hidden');
-    dom.scriptBadge.classList.add('hidden');
     dom.variantBadge.classList.add('hidden');
     hideNextRow();
   }
 
   function syncBilingualClass() {
-    const hasSecondary = !!(lyrics && lyrics.hasSecondary);
+    const hasSecondary = !!(lyrics && matchesTrack(lyricsIdentity) && lyrics.hasSecondary);
     const visible = hasSecondary && !!state.bilingualEnabled;
     if (document.body.classList.contains('is-bilingual') !== visible) cancelRowMotion();
     document.body.classList.toggle('is-bilingual', visible);
@@ -898,6 +1150,8 @@
     dom.activeLineWrap.classList.toggle('has-focus-line', validActive);
     if (!validActive) dom.lyricRows.style.removeProperty('margin-top');
     if (!validActive) {
+      if (tripleFitState) clearTripleFit();
+      window.LyriSyncNoteParticles?.hide();
       focusTrack = null;
       renderPreviousRow(-1);
       if (renderedLyric.index >= 0) resetRenderedLyric();
@@ -909,34 +1163,31 @@
 
       showEmptyState(kind);
       if (kind === 'prelude') {
-        renderQueuedSentence(lyrics.sentences[0]);
-        dom.lineCounter.textContent = `-- / ${String(lyrics.sentences.length).padStart(2, '0')}`;
-        dom.scriptBadge.classList.remove('hidden');
-        dom.scriptBadge.textContent = (lyrics.variant && lyrics.variant !== 'original') ? (lyrics.variantLabel || '辅助歌词') : '前奏';
+        if (emptyPreviewSentence !== lyrics.sentences[0]) {
+          emptyPreviewSentence = lyrics.sentences[0];
+          renderQueuedSentence(emptyPreviewSentence);
+        }
+        setText(dom.lineCounter, `-- / ${String(lyrics.sentences.length).padStart(2, '0')}`);
         dom.variantBadge.classList.add('hidden');
       } else {
+        emptyPreviewSentence = null;
         hideNextRow();
-        dom.lineCounter.textContent = ready ? `-- / ${String(lyrics.sentences.length).padStart(2, '0')}` : '— / —';
-        dom.scriptBadge.classList.add('hidden');
+        setText(dom.lineCounter, ready ? `-- / ${String(lyrics.sentences.length).padStart(2, '0')}` : '— / —');
         dom.variantBadge.classList.add('hidden');
       }
 
       if (activeRenderKey !== null) {
         activeRenderKey = null;
         wordEls.clear();
-        timelineEls.clear();
         dom.activeLine.replaceChildren();
-        dom.wordTimeline.replaceChildren();
-        const placeholder = document.createElement('div');
-        placeholder.className = 'timeline-empty';
-        placeholder.textContent = '载入逐词歌词后，这里会显示每个词的时刻与时长。';
-        dom.wordTimeline.appendChild(placeholder);
+        renderTimeline(null);
       }
       return;
     }
 
     const sentence = lyrics.sentences[active];
-    const key = `${state.trackKey}::${lyrics.title}::${active}`;
+    emptyPreviewSentence = null;
+    const key = `${state.trackGeneration}::${state.trackKey}::${lyrics.title}::${active}`;
     if (activeRenderKey !== key) {
       const rowSnapshot = captureRowMotion(active);
       activeRenderKey = key;
@@ -949,42 +1200,125 @@
       renderTimeline(sentence);
       renderQueuedSentence(nextSentence, false);
       dom.lineCounter.textContent = `${String(active + 1).padStart(2, '0')} / ${String(lyrics.sentences.length).padStart(2, '0')}`;
-      dom.scriptBadge.classList.remove('hidden');
-      dom.scriptBadge.textContent = !(sentence.tokens || []).some(t => t.kind === 'word') ? '行级歌词' :
-        sentence.script === 'ja' ? '日语 · 逐词' : sentence.script === 'zh'
-        ? '中文 · 逐字'
-        : sentence.script === 'romanized' ? '音译 · 逐词' : '英文 · 逐词';
-      if (state.lyricsVariantLabel) {
-        dom.variantBadge.textContent = state.lyricsVariantLabel;
-        dom.variantBadge.title = '当前只找到这一版本；QQ 音乐切回原词后重新加载可更新。';
-        dom.variantBadge.classList.remove('hidden');
-      } else {
-        dom.variantBadge.classList.add('hidden');
-      }
       dom.activeLineWrap.scrollTop = 0;
       measureFocusLayout();
       animateRows(rowSnapshot, active);
       lastTimelineWord = null;
     }
+    // The lyric payload and state can arrive in either order. Refresh this
+    // badge even when the sentence did not require a new render.
+    const variant = lyrics?.variant || state.lyricsVariant;
+    const derivedLabel = variant === 'romanization' ? '原文缺失 · 音译' :
+      variant === 'translation' ? '原文缺失 · 译文' :
+      !variant ? (state.lyricsVariantLabel || '') : '';
+    setText(dom.variantBadge, derivedLabel);
+    setTitle(dom.variantBadge, derivedLabel ? '当前提供的数据没有原文；不会推测或补写。' : '');
+    dom.variantBadge.classList.toggle('hidden', !derivedLabel);
   }
 
 
-  // Existing line-level romanization has no independent word timing. Only
-  // display it under individual Han tokens when the supplied data is plainly
-  // one Cantonese syllable per individual character, in order.
-  // Translation, split/mixed scripts and any ambiguity remain a
-  // complete second line verbatim.
+  // Independent tracks take precedence; a legacy second line belongs only to
+  // the kind it declares. It must never be shown twice or replace the original.
+  function getTranslationText(sentence) {
+    return sentence.translationText || (lyrics?.secondaryKind === 'translation' ? sentence.secondaryText : '') || '';
+  }
+
+  function getRomanizationText(sentence) {
+    return sentence.romanizationText || (lyrics?.secondaryKind === 'romanization' ? sentence.secondaryText : '') || '';
+  }
+
+  function getRomanizationLabel() {
+    return lyrics?.romanizationLabel || (lyrics?.secondaryKind === 'romanization' ? lyrics.secondaryLabel : '') || '读音';
+  }
+
+  function getTranslationLabel() {
+    return lyrics?.translationLabel || (lyrics?.secondaryKind === 'translation' ? lyrics.secondaryLabel : '') || '译文';
+  }
+
   function isCantoneseRomanization() {
-    return !!lyrics && lyrics.secondaryKind === 'romanization' &&
-      /粤语|粤拼|Jyutping|Cantonese/i.test(lyrics.secondaryLabel || '');
+    return /粤语|粤拼|Jyutping|Cantonese/i.test(getRomanizationLabel());
+  }
+
+  function suppliedReadingText(tokens) {
+    return tokens.map(t => typeof t.raw === 'string' && t.raw.trim() ? t.raw :
+      (t.leadSpace ? ' ' : '') + t.text + (t.trailSpace ? ' ' : '')).join('').trim();
+  }
+
+  function getTimedJapaneseReading(sentence, words, reading) {
+    // Japanese exports are not character-to-syllable: one kanji can carry
+    // several morae (表 -> hyo + u), while a small kana can be part of the
+    // preceding syllable (じ + ゃ -> ja). Map each supplied reading token to
+    // the written token it overlaps most, including small timing gaps.
+    if (!words.length || !reading ||
+        !(sentence.script === 'ja' || /日语|Japanese|Romaji/i.test(getRomanizationLabel()))) return null;
+    const source = sentence.romanizationTokens || [];
+    if (!source.length || source.some(t => !['word', 'punct', 'space'].includes(t.kind))) return null;
+    const read = source.filter(t => t.kind === 'word' || t.kind === 'punct');
+    const real = t => typeof t.text === 'string' && t.text.trim() &&
+      Number.isFinite(t.startMs) && Number.isFinite(t.endMs) && t.endMs > t.startMs;
+    const noSpace = s => s.replace(/\s+/gu, '');
+    if (!read.length || !read.every(real) || !words.every(real) ||
+        noSpace(suppliedReadingText(read)) !== noSpace(reading)) return null;
+
+    const overlap = (a, b) => Math.max(0,
+      Math.min(a.endMs, b.endMs) - Math.max(a.startMs, b.startMs));
+    const distance = (a, b) => Math.max(0,
+      Math.max(a.startMs, b.startMs) - Math.min(a.endMs, b.endMs));
+    const grouped = new Map();
+    for (const token of read) {
+      let best = -1;
+      let bestOverlap = 0;
+      for (let i = 0; i < words.length; i++) {
+        const value = overlap(token, words[i]);
+        if (value > bestOverlap) {
+          best = i;
+          bestOverlap = value;
+        }
+      }
+      if (bestOverlap === 0) {
+        let bestDistance = Infinity;
+        for (let i = 0; i < words.length; i++) {
+          const value = distance(token, words[i]);
+          if (value < bestDistance) {
+            best = i;
+            bestDistance = value;
+          }
+        }
+        // A punctuation reading can sit just outside the final sung token.
+        if (best < 0 || (token.kind !== 'punct' && bestDistance > 30)) return null;
+      }
+      if (best < 0) return null;
+      const word = words[best];
+      const list = grouped.get(word.index) || [];
+      list.push(token);
+      grouped.set(word.index, list);
+    }
+
+    // Small kana borrow the preceding mora's reading and may have no token
+    // of their own. Every other written token must be represented by sound.
+    const smallKana = /^[ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ]$/u;
+    for (const word of words) {
+      if (smallKana.test(word.text || '')) continue;
+      if (!read.some(token => overlap(token, word) > 0 || distance(token, word) <= 30)) return null;
+    }
+
+    const indexed = new Map();
+    for (const word of words) {
+      const list = grouped.get(word.index);
+      if (!list || !list.length) continue;
+      indexed.set(word.index, suppliedReadingText(list));
+    }
+    return indexed.size ? indexed : null;
   }
 
   function getAlignedRomanization(sentence, words) {
-    if (!isCantoneseRomanization() ||
-        sentence.script !== 'zh' || !words.length ||
-        typeof sentence.secondaryText !== 'string' || !sentence.secondaryText.trim()) return null;
-
-    const syllables = sentence.secondaryText.trim().split(/\s+/u);
+    const reading = getRomanizationText(sentence);
+    const japanese = getTimedJapaneseReading(sentence, words, reading);
+    if (japanese) return japanese;
+    // Preserve the existing strict 1:1 Cantonese character/syllable behavior.
+    // For Japanese without reliable source timing, always keep the whole line.
+    if (!isCantoneseRomanization() || sentence.script !== 'zh' || !words.length || !reading.trim()) return null;
+    const syllables = reading.trim().split(/\s+/u);
     if (syllables.length !== words.length ||
         !syllables.every(syllable => /^[a-z]{1,8}[1-9]?$/i.test(syllable))) return null;
     if (!words.every(token => token.isCjk === true && /^\p{Script=Han}$/u.test(token.text || ''))) return null;
@@ -994,6 +1328,24 @@
     const indexed = new Map();
     words.forEach((token, index) => indexed.set(token.index, syllables[index]));
     return indexed.size === words.length ? indexed : null;
+  }
+
+  function appendCompanionLine(line, content, kind, labelText) {
+    if (!content) return;
+    const secondary = document.createElement('div');
+    secondary.className = 'active-secondary' + (kind === 'translation' ? ' is-translation' :
+      isCantoneseRomanization() ? ' is-jyutping is-romanization' : ' is-romanization');
+    if (labelText) {
+      const label = document.createElement('span');
+      label.className = 'secondary-label';
+      label.textContent = labelText;
+      secondary.appendChild(label);
+    }
+    const text = document.createElement('span');
+    text.className = 'secondary-text' + (kind === 'translation' ? ' lyric-translation' : '');
+    text.textContent = content;
+    secondary.appendChild(text);
+    line.appendChild(secondary);
   }
 
   function sentenceRequiresCompact(sentence) {
@@ -1008,8 +1360,12 @@
   }
 
   function renderSentenceLine(line, sentence, { interactive = false, wordMap = null, compact = null } = {}) {
+    line.style.removeProperty('--comet-line-alpha');
+    line.style.removeProperty('--comet-translation-alpha');
     line.replaceChildren();
     const words = (sentence.tokens || []).filter((token) => token.kind === 'word');
+    const identity = interactive ? lyricsIdentity : null;
+    const sentenceIndex = sentence.index ?? state.activeSentence;
     const romanization = getAlignedRomanization(sentence, words);
     const untimedText = suppliedUntimedText(sentence, words);
     line.className = `active-line ${['zh', 'ja'].includes(sentence.script) ? 'is-zh' : 'is-en'}${interactive ? '' : ' queued-line'}`;
@@ -1113,8 +1469,8 @@
 
         if (interactive) {
           button.addEventListener('click', () => {
-            if (state.activeSentence >= 0) {
-              send({ type: 'seekWord', sentenceIndex: state.activeSentence, tokenIndex: token.index });
+            if (hasReadyLyrics() && identity === lyricsIdentity && sentenceIndex >= 0) {
+              sendForTrack({ type: 'seekWord', sentenceIndex, tokenIndex: token.index }, identity);
             }
           });
         }
@@ -1132,21 +1488,9 @@
 
 
 
-    if (sentence.secondaryText && !romanization) {
-      const secondary = document.createElement('div');
-      secondary.className = 'active-secondary' + (isCantoneseRomanization() ? ' is-jyutping' : '');
-      if (lyrics && lyrics.secondaryLabel) {
-        const label = document.createElement('span');
-        label.className = 'secondary-label';
-        label.textContent = lyrics.secondaryLabel;
-        secondary.appendChild(label);
-      }
-      const text = document.createElement('span');
-      text.className = 'secondary-text';
-      text.textContent = sentence.secondaryText;
-      secondary.appendChild(text);
-      line.appendChild(secondary);
-    }
+    if (!romanization) appendCompanionLine(line, getRomanizationText(sentence), 'romanization', getRomanizationLabel());
+    appendCompanionLine(line, getTranslationText(sentence), 'translation', getTranslationLabel());
+    alignLiaisonBadges(line);
   }
 
   function renderActiveSentence(sentence, compact = null) {
@@ -1154,15 +1498,25 @@
     renderSentenceLine(dom.activeLine, sentence, { interactive: true, wordMap: wordEls, compact });
   }
 
-  function renderTimeline(sentence) {
-    const container = dom.wordTimeline;
-    container.replaceChildren();
+  function clearTimeline() {
     timelineEls.clear();
-    const words = (sentence.tokens || []).filter((token) => token.kind === 'word');
+    lastTimelineWord = null;
+    if (dom.wordTimeline.hasChildNodes()) dom.wordTimeline.replaceChildren();
+    dom.wordTimeline.classList.remove('loop-visual-reset');
+  }
+
+  function renderTimeline(sentence) {
+    clearTimeline();
+    if (!appearance.timeline) return;
+    const container = dom.wordTimeline;
+    const identity = lyricsIdentity;
+    const sentenceIndex = sentence?.index ?? state.activeSentence;
+    const words = (sentence?.tokens || []).filter((token) => token.kind === 'word');
     if (words.length === 0) {
       const placeholder = document.createElement('div');
       placeholder.className = 'timeline-empty';
-      placeholder.textContent = '这一句没有可用的逐词时间。';
+      placeholder.textContent = sentence ? '这一句没有可用的逐词时间。' :
+        '载入逐词歌词后，这里会显示每个词的时刻与时长。';
       container.appendChild(placeholder);
       return;
     }
@@ -1193,8 +1547,8 @@
       bar.appendChild(fill);
       button.append(word, ipa, time, bar);
       button.addEventListener('click', () => {
-        if (state.activeSentence >= 0) {
-          send({ type: 'seekWord', sentenceIndex: state.activeSentence, tokenIndex: token.index });
+        if (hasReadyLyrics() && identity === lyricsIdentity && sentenceIndex >= 0) {
+          sendForTrack({ type: 'seekWord', sentenceIndex, tokenIndex: token.index }, identity);
         }
       });
       container.appendChild(button);
@@ -1219,6 +1573,7 @@
   }
 
   function stopVisualFrames() {
+    window.LyriSyncNoteParticles?.hide();
     visualClock.running = false;
     if (visualClock.raf) window.cancelAnimationFrame(visualClock.raf);
     visualClock.raf = 0;
@@ -1243,7 +1598,7 @@
     if (!['togglePlay', 'seekPosition', 'seekSentence', 'seekWord', 'playSentence', 'prevSentence', 'nextSentence', 'setLoop'].includes(type)) return;
     stopVisualFrames();
     visualClock.intent = {
-      track: state.trackKey,
+      track: trackIdentity(),
       raw: Number(state.positionMs) || 0,
       playing: !!state.playing,
       sentence: state.activeSentence,
@@ -1257,7 +1612,7 @@
   }
 
   function visualIdentity() {
-    return state.trackKey + '|' + state.activeSentence + '|' + state.loopReplayEpoch;
+    return state.trackGeneration + '|' + state.trackKey + '|' + state.activeSentence + '|' + state.loopReplayEpoch;
   }
 
   function predictedVisualPosition(now) {
@@ -1327,7 +1682,7 @@
     const captureStamp = Date.parse(state.positionCapturedAtUtc || '');
     const epochChanged = identity !== visualClock.identity || reset;
     const intent = visualClock.intent;
-    if (intent && (intent.track !== state.trackKey || intent.playing !== !!state.playing ||
+    if (intent && (!matchesTrack(intent.track) || intent.playing !== !!state.playing ||
         intent.sentence !== state.activeSentence || raw + 100 < intent.raw ||
         Math.abs(raw - intent.raw) > 1200 || now >= intent.until || reset)) {
       visualClock.intent = null;
@@ -1385,11 +1740,15 @@
   }
 
   function resetLoopPresentation() {
+    window.LyriSyncNoteParticles?.hide();
     // The host increments this generation only after a fresh paused rewind.
     // Same-song/same-sentence render keys therefore no longer retain the old
     // round's complete colors and horizontal timeline scroll position.
+    for (const word of wordEls.values()) word.style.removeProperty('--comet-alpha');
+    dom.activeLine.style.removeProperty('--comet-line-alpha');
+    dom.activeLine.style.removeProperty('--comet-translation-alpha');
     dom.activeLine.classList.add('loop-visual-reset');
-    dom.wordTimeline.classList.add('loop-visual-reset');
+    if (appearance.timeline) dom.wordTimeline.classList.add('loop-visual-reset');
     for (const map of [wordEls, timelineEls]) {
       for (const element of map.values()) {
         element.classList.remove('done', 'now');
@@ -1398,12 +1757,113 @@
       }
     }
     lastTimelineWord = null;
-    dom.wordTimeline.scrollTo({ left: 0, behavior: 'auto' });
+    if (appearance.timeline) dom.wordTimeline.scrollTo({ left: 0, behavior: 'auto' });
     if (focusTrack) focusTrack.view.scrollLeft = 0;
     void dom.activeLine.offsetWidth;
     window.requestAnimationFrame(() => {
       dom.activeLine.classList.remove('loop-visual-reset');
-      dom.wordTimeline.classList.remove('loop-visual-reset');
+      if (appearance.timeline) dom.wordTimeline.classList.remove('loop-visual-reset');
+    });
+  }
+
+  // Soft afterglow tied to the existing media clock, never a wall-clock CSS timer.
+  // A word and all its annotations share one envelope. Layout and controls stay put.
+  const cometTailMs = 1400;
+  const cometTranslationTailMs = 750;
+  function cometAlphaAt(endMs, positionMs, tailMs = cometTailMs) {
+    if (!Number.isFinite(endMs) || !Number.isFinite(positionMs)) return 1;
+    const t = clamp((positionMs - endMs) / tailMs, 0, 1);
+    return 1 - t*t*(3 - 2*t);
+  }
+
+  function setCometAlpha(node, property, value) {
+    if (!node) return;
+    const alpha = value === 1 ? '' : value === 0 ? '0' : value.toFixed(3);
+    if (node.style.getPropertyValue(property) === alpha) return;
+    if (alpha) node.style.setProperty(property, alpha);
+    else node.style.removeProperty(property);
+  }
+
+  function hasCometTiming(token) {
+    return token.kind === 'word' && Number.isFinite(token.endMs) &&
+      Number.isFinite(token.startMs) && token.endMs > token.startMs;
+  }
+
+  function paintCometInk(node, token, positionMs) {
+    if (!hasCometTiming(token)) return;
+    setCometAlpha(node, '--comet-alpha', cometAlphaAt(token.endMs, positionMs));
+  }
+
+  function paintCometLine(line, sentence, positionMs) {
+    if (!sentence) return;
+    // A translation or unaligned phonetic line has no per-word alignment.
+    // Fade it as a single block by the mean envelope of real timed words:
+    // no guessed mapping, and it reaches zero with the last word's tail.
+    const hasTranslation = getTranslationText(sentence).trim() !== '';
+    let total = 0;
+    let translationTotal = 0;
+    let count = 0;
+    for (const token of sentence.tokens || []) {
+      if (!hasCometTiming(token)) continue;
+      total += cometAlphaAt(token.endMs, positionMs);
+      if (hasTranslation) translationTotal += cometAlphaAt(token.endMs, positionMs, cometTranslationTailMs);
+      count++;
+    }
+    // Line-only lyrics have a real line time, but no syllable timing.
+    const lineAlpha = count ? total / count : cometAlphaAt(sentence.endMs, positionMs);
+    setCometAlpha(line, '--comet-line-alpha', lineAlpha);
+    if (hasTranslation) {
+      // Only the unaligned translation fades more quickly. Do not speed up
+      // the original text, punctuation, phonetic line or individual words.
+      const translationAlpha = count ? translationTotal / count
+        : cometAlphaAt(sentence.endMs, positionMs, cometTranslationTailMs);
+      setCometAlpha(line, '--comet-translation-alpha', translationAlpha);
+    }
+  }
+
+  function clearCometInk() {
+    for (const map of [wordEls, previousCometWords]) {
+      for (const word of map.values()) word.style.removeProperty('--comet-alpha');
+    }
+    for (const line of [dom.activeLine, dom.previousLine, dom.nextLine]) {
+      line.style.removeProperty('--comet-line-alpha');
+      line.style.removeProperty('--comet-translation-alpha');
+    }
+  }
+
+  // The sequence is deterministic across genuinely timed words, including a replay.
+  // Only actual token starts can emit. A short pulse may finish fading after
+  // a short word ends, but a leading gap never emits and a new word takes over.
+  let noteParticleSource = null;
+  let noteParticleOffsets = [];
+  function paintLyricNote(token, ordinal, positionMs) {
+    if (!appearance.noteParticles) return;
+    const particles = window.LyriSyncNoteParticles;
+    if (!particles) return;
+    if (!token || !state.playing || !visualClock.running || state.countdownActive ||
+        state.loopReplayPending || progressGesture || visualClock.intent || document.hidden || reduceMotion() ||
+        dom.activeLineWrap.classList.contains('is-browsing')) {
+      particles.hide();
+      return;
+    }
+    const word = wordEls.get(token.index)?.querySelector('.word-text');
+    if (!word) { particles.hide(); return; }
+    if (noteParticleSource !== lyrics) {
+      noteParticleSource = lyrics;
+      let count = 0;
+      noteParticleOffsets = lyrics.sentences.map(sentence => {
+        const offset = count;
+        for (const item of sentence.tokens || []) if (hasCometTiming(item)) count++;
+        return offset;
+      });
+    }
+    particles.paint({
+      container: dom.activeLineWrap,
+      word,
+      previous: appearance.lines === 3 ? dom.previousLineRow : null,
+      ordinal: (noteParticleOffsets[state.activeSentence] || 0) + ordinal,
+      elapsed: positionMs - token.startMs,
+      duration: token.endMs - token.startMs,
     });
   }
 
@@ -1412,11 +1872,33 @@
     const active = state.activeSentence;
     if (active < 0 || active >= lyrics.sentences.length) return;
     const sentence = lyrics.sentences[active];
+    if (appearance.comet) {
+      paintCometLine(dom.activeLine, sentence, positionMs);
+      if (appearance.lines === 3 && active > 0) {
+        // Keep the same fading ink after a line changes slots in three-line mode.
+        const previous = lyrics.sentences[active - 1];
+        paintCometLine(dom.previousLine, previous, positionMs);
+        for (const token of previous?.tokens || []) {
+          if (token.kind === 'word') paintCometInk(previousCometWords.get(token.index), token, positionMs);
+        }
+      }
+    }
     let firstWord = null;
     let currentWord = null;
+    let noteCandidate = null;
+    let noteOrdinal = -1;
+    let timedOrdinal = 0;
+    const noteLifetime = appearance.noteParticles ? (window.LyriSyncNoteParticles?.lifetimeMs || 0) : 0;
 
     for (const token of sentence.tokens || []) {
       if (token.kind !== 'word') continue;
+      if (noteLifetime && hasCometTiming(token)) {
+        if (positionMs >= token.startMs && positionMs < token.startMs + noteLifetime) {
+          noteCandidate = token;
+          noteOrdinal = timedOrdinal;
+        }
+        timedOrdinal++;
+      }
       if (firstWord === null) firstWord = token.index;
       if (positionMs >= token.startMs) currentWord = token.index;
     }
@@ -1446,6 +1928,7 @@
       if (token.index === currentWord) followWord(token.index, fraction);
       const wordEl = wordEls.get(token.index);
       if (wordEl) {
+        if (appearance.comet) paintCometInk(wordEl, token, positionMs);
         wordEl.classList.toggle('done', className === 'done');
         wordEl.classList.toggle('now', className === 'now');
         wordEl.classList.toggle('future', className === 'future');
@@ -1453,7 +1936,7 @@
       }
       const browseWord = browseWordEls.get(token.index);
       if (browseWord && browseWord.style.getPropertyValue('--p') !== percent) browseWord.style.setProperty('--p', percent);
-      const segEl = timelineEls.get(token.index);
+      const segEl = appearance.timeline ? timelineEls.get(token.index) : null;
       if (segEl) {
         segEl.classList.toggle('done', className === 'done');
         segEl.classList.toggle('now', className === 'now');
@@ -1462,7 +1945,11 @@
       }
     }
 
-    if (currentWord !== lastTimelineWord && currentWord !== null) {
+    if (appearance.noteParticles) {
+      paintLyricNote(noteCandidate?.index === currentWord ? noteCandidate : null, noteOrdinal, positionMs);
+    }
+
+    if (appearance.timeline && currentWord !== lastTimelineWord && currentWord !== null) {
       lastTimelineWord = currentWord;
       const segEl = timelineEls.get(currentWord);
       if (segEl && appearance.timeline) {
@@ -1496,6 +1983,7 @@
     }
 
     const fragment = document.createDocumentFragment();
+    const identity = lyricsIdentity;
     lyrics.sentences.forEach((sentence, index) => {
       const row = document.createElement('button');
       row.type = 'button';
@@ -1510,17 +1998,22 @@
       const text = document.createElement('span');
       text.className = 'row-text';
       text.textContent = sentence.plainText || sentence.text || '';
-      const secondary = document.createElement('span');
-      secondary.className = 'row-secondary';
-      secondary.textContent = sentence.secondaryText || '';
       const time = document.createElement('span');
       time.className = 'row-time';
       time.textContent = formatPreciseTime(sentence.startMs);
       copy.append(text);
-      if (secondary.textContent) copy.appendChild(secondary);
+      for (const [kind, content] of [['romanization', getRomanizationText(sentence)], ['translation', getTranslationText(sentence)]]) {
+        if (!content) continue;
+        const secondary = document.createElement('span');
+        secondary.className = 'row-secondary' + (kind === 'translation' ? ' lyric-translation' : '');
+        secondary.textContent = content;
+        copy.appendChild(secondary);
+      }
       copy.appendChild(time);
       row.append(number, copy);
-      row.addEventListener('click', () => send({ type: 'seekSentence', index }));
+      row.addEventListener('click', () => {
+        if (hasReadyLyrics() && identity === lyricsIdentity) sendForTrack({ type: 'seekSentence', index }, identity);
+      });
       fragment.appendChild(row);
       sentenceRows.push(row);
     });
@@ -1626,17 +2119,20 @@
 
   function paintProgress(position, duration) {
     const safe = clamp(Number(position) || 0, 0, Math.max(0, duration));
-    dom.progressSlider.max = String(Math.max(1, duration));
-    dom.progressSlider.value = String(Math.round(safe));
-    dom.progressSlider.setAttribute('aria-valuetext', formatTime(safe) + ' / ' + formatTime(duration));
+    const max = String(Math.max(1, duration));
+    const value = String(Math.round(safe));
+    if (dom.progressSlider.max !== max) dom.progressSlider.max = max;
+    if (dom.progressSlider.value !== value) dom.progressSlider.value = value;
+    setAttribute(dom.progressSlider, 'aria-valuetext', formatTime(safe) + ' / ' + formatTime(duration));
     setText(dom.timeElapsed, formatTime(safe));
     setText(dom.timeTotal, formatTime(duration));
-    dom.progressFill.style.width = duration > 0 ? (safe / duration * 100) + '%' : '0%';
+    const width = duration > 0 ? (safe / duration * 100) + '%' : '0%';
+    if (dom.progressFill.style.width !== width) dom.progressFill.style.width = width;
   }
 
   function sameSeekTrack(gesture) {
-    return progressAvailable() && gesture.trackKey === state.trackKey &&
-      gesture.duration === Number(state.durationMs);
+    return progressAvailable() && matchesTrack(gesture) &&
+      gesture.durationMs === Number(state.durationMs);
   }
 
   function releaseProgressPointer(gesture) {
@@ -1655,10 +2151,10 @@
   }
 
   function syncProgress() {
-    dom.progressSlider.disabled = !progressAvailable();
+    setDisabled(dom.progressSlider, !progressAvailable());
     if (progressGesture && !sameSeekTrack(progressGesture)) discardProgressGesture();
     if (progressGesture) {
-      paintProgress(progressGesture.position, progressGesture.duration);
+      paintProgress(progressGesture.position, progressGesture.durationMs);
     } else {
       paintProgress(Number(state.positionMs) || 0, Math.max(0, Number(state.durationMs) || 0));
     }
@@ -1669,8 +2165,7 @@
     if (progressGesture) discardProgressGesture();
     progressGesture = {
       pointerId,
-      trackKey: state.trackKey,
-      duration: Number(state.durationMs),
+      ...trackIdentity(),
       position: clamp(Number(state.positionMs) || 0, 0, Number(state.durationMs)),
     };
     dom.progressTrack.classList.add('is-seeking');
@@ -1683,8 +2178,8 @@
       if (progressGesture) discardProgressGesture();
       return;
     }
-    progressGesture.position = Math.round(clamp(position, 0, progressGesture.duration));
-    paintProgress(progressGesture.position, progressGesture.duration);
+    progressGesture.position = Math.round(clamp(position, 0, progressGesture.durationMs));
+    paintProgress(progressGesture.position, progressGesture.durationMs);
   }
 
   function pointerProgress(event) {
@@ -1692,7 +2187,7 @@
     const rect = dom.progressSlider.getBoundingClientRect();
     const inset = 7;
     const fraction = clamp((event.clientX - rect.left - inset) / Math.max(1, rect.width - inset * 2), 0, 1);
-    previewProgress(fraction * progressGesture.duration);
+    previewProgress(fraction * progressGesture.durationMs);
   }
 
   function commitProgressGesture() {
@@ -1702,7 +2197,7 @@
     const positionMs = gesture.position;
     discardProgressGesture();
     if (valid) {
-      send({ type: 'seekPosition', trackKey: gesture.trackKey, durationMs: gesture.duration, positionMs });
+      sendForTrack({ type: 'seekPosition', positionMs }, gesture);
     }
   }
 
@@ -1737,7 +2232,7 @@
       event.preventDefault();
       if (!progressGesture && !beginProgressGesture(null)) return;
       if (!progressGesture || progressGesture.pointerId !== null) return;
-      previewProgress(event.key === 'Home' ? 0 : event.key === 'End' ? progressGesture.duration : progressGesture.position + keyDelta[event.key]);
+      previewProgress(event.key === 'Home' ? 0 : event.key === 'End' ? progressGesture.durationMs : progressGesture.position + keyDelta[event.key]);
     });
     slider.addEventListener('keyup', event => {
       if (seekKey(event.key) && progressGesture && progressGesture.pointerId === null) {
@@ -1763,8 +2258,23 @@
 
   function updateState(next) {
     const previousReplayEpoch = state.loopReplayEpoch;
+    // Static metadata/options may be omitted by the host when unchanged.
     state = { ...state, ...next };
-    if (next.hotkeys) state.hotkeys = next.hotkeys;
+    // Lyrics can precede the first authoritative state for their track.
+    // Never display stale list rows, and never discard a newer pending payload.
+    if (lyricsIdentity && !matchesTrack(lyricsIdentity)) {
+      lyrics = null;
+      lyricsIdentity = null;
+      clearLyricsDom();
+    }
+    const pending = pendingLyricMessage;
+    if (pending && sameTrackIdentity(trackIdentity(pending)) &&
+        (pending.type === 'lyricsCleared' || state.connected)) {
+      pendingLyricMessage = null;
+      installLyricMessage(pending);
+    } else if (pending && olderTrack(trackIdentity(pending))) {
+      pendingLyricMessage = null;
+    }
 
     const connected = !!state.connected;
     document.body.classList.toggle('is-playing', !!state.playing);
@@ -1772,14 +2282,14 @@
 
     if (connected) {
       setText(dom.trackTitle, state.title || '未知歌曲');
-      dom.trackTitle.title = state.title || '';
+      setTitle(dom.trackTitle, state.title || '');
       setText(dom.trackArtist, [state.artist, state.album].filter(Boolean).join(' · ') || '未知歌手');
-      dom.trackArtist.title = [state.artist, state.album].filter(Boolean).join(' · ');
+      setTitle(dom.trackArtist, [state.artist, state.album].filter(Boolean).join(' · '));
     } else {
       setText(dom.trackTitle, '等待 QQ 音乐播放…');
-      dom.trackTitle.title = '';
+      setTitle(dom.trackTitle, '');
       setText(dom.trackArtist, '打开 QQ 音乐并播放一首带逐词歌词的歌曲');
-      dom.trackArtist.title = '';
+      setTitle(dom.trackArtist, '');
     }
 
     syncProgress();
@@ -1792,35 +2302,30 @@
     const iconPaused = countdownActive || (!state.playing && !state.loopReplayPending);
     dom.iconPlay.classList.toggle('hidden', !iconPaused);
     dom.iconPause.classList.toggle('hidden', iconPaused);
-    dom.playBtn.disabled = !connected;
-    dom.playBtn.title = state.loopReplayPending ? '取消循环回跳并暂停' : countdownActive ? '立即继续' : (state.playing ? '暂停' : '播放');
-    dom.playBtn.setAttribute('aria-label', dom.playBtn.title);
+    setDisabled(dom.playBtn, !connected);
+    setTitle(dom.playBtn, state.loopReplayPending ? '取消循环回跳并暂停' : countdownActive ? '立即继续' : (state.playing ? '暂停' : '播放'));
+    setAttribute(dom.playBtn, 'aria-label', dom.playBtn.title);
 
     const hasLyrics = hasReadyLyrics();
     const nav = selectedSentenceIndex();
-    dom.prevBtn.disabled = !hasLyrics || nav <= 0;
-    dom.nextBtn.disabled = !hasLyrics || nav >= state.totalSentences - 1;
 
-    dom.loopToggle.disabled = !hasLyrics;
-    dom.loopToggle.setAttribute('aria-checked', String(!!state.loopEnabled));
-    dom.loopToggle.title = state.loopEnabled ? '关闭单句循环' : '开启单句循环';
-    dom.loopToggle.setAttribute('aria-label', dom.loopToggle.title);
-    dom.autopauseToggle.setAttribute('aria-checked', String(!!state.autoPauseEnabled));
+    setDisabled(dom.loopToggle, !hasLyrics);
+    setAttribute(dom.loopToggle, 'aria-checked', String(!!state.loopEnabled));
+    setTitle(dom.loopToggle, state.loopEnabled ? '关闭单句循环' : '开启单句循环');
+    setAttribute(dom.loopToggle, 'aria-label', dom.loopToggle.title);
+    setAttribute(dom.autopauseToggle, 'aria-checked', String(!!state.autoPauseEnabled));
     dom.loopToggle.classList.toggle('on', !!state.loopEnabled);
     dom.autopauseToggle.classList.toggle('on', !!state.autoPauseEnabled);
-    dom.bilingualToggle.disabled = !hasLyrics || !state.lyricsHasSecondary;
-    dom.bilingualToggle.setAttribute('aria-checked', String(!!state.bilingualEnabled));
+    setAttribute(dom.bilingualToggle, 'aria-checked', String(!!state.bilingualEnabled));
     dom.bilingualToggle.classList.toggle('on', !!state.bilingualEnabled);
-    dom.bilingualToggle.title = state.lyricsHasSecondary
-      ? (state.bilingualEnabled ? '关闭译文/拼音第二行' : '显示译文/拼音第二行')
-      : '当前歌曲没有可用的译文或粤语拼音';
+    setTitle(dom.bilingualToggle, state.bilingualEnabled ? '关闭译文和读音' : '显示译文和读音（有数据时）');
     syncBilingualClass();
 
     const seconds = Math.round(Number(state.pauseSeconds) || 5);
     setText(dom.pauseSeconds, String(seconds));
     setText(dom.pauseBadgeSeconds, String(seconds));
-    dom.pauseMinus.disabled = seconds <= 1;
-    dom.pausePlus.disabled = seconds >= 30;
+    setDisabled(dom.pauseMinus, seconds <= 1);
+    setDisabled(dom.pausePlus, seconds >= 30);
     dom.loopBadge.classList.toggle('hidden', !state.loopEnabled);
     dom.pauseBadge.classList.toggle('hidden', !state.autoPauseEnabled);
 
@@ -1841,8 +2346,8 @@
 
   function updateNavigationUi(navIndex, hasLyrics) {
     const prevIndex = hasLyrics ? (navIndex >= 0 ? navIndex : state.activeSentence) : -1;
-    dom.prevBtn.disabled = !hasLyrics || prevIndex <= 0;
-    dom.nextBtn.disabled = !hasLyrics || (navIndex >= 0 ? navIndex : prevIndex) >= state.totalSentences - 1;
+    setDisabled(dom.prevBtn, !hasLyrics || prevIndex <= 0);
+    setDisabled(dom.nextBtn, !hasLyrics || (navIndex >= 0 ? navIndex : prevIndex) >= state.totalSentences - 1);
   }
 
   function updateModeCopy() {
@@ -1874,15 +2379,15 @@
     const prev = state.hotkeys && state.hotkeys.prev ? state.hotkeys.prev : defaultHotkeys.prev;
     const next = state.hotkeys && state.hotkeys.next ? state.hotkeys.next : defaultHotkeys.next;
     setText(dom.hotkeyChipText, `${prev.label}  /  ${next.label}`);
-    dom.hotkeyChip.title = `上一句：${prev.label}　下一句：${next.label}（点击修改）`;
+    setTitle(dom.hotkeyChip, `上一句：${prev.label}　下一句：${next.label}（点击修改）`);
     dom.hotkeyChip.classList.toggle('has-error', !!state.hotkeysError);
     dom.hotkeyBanner.classList.toggle('hidden', !state.hotkeysError);
     if (state.hotkeysError) setText(dom.hotkeyBannerText, state.hotkeysError);
   }
 
   function updateTopmostState() {
-    dom.topmostBtn.setAttribute('aria-pressed', String(!!state.topmost));
-    dom.topmostBtn.title = state.topmost ? '取消窗口置顶' : '窗口置顶';
+    setAttribute(dom.topmostBtn, 'aria-pressed', String(!!state.topmost));
+    setTitle(dom.topmostBtn, state.topmost ? '取消窗口置顶' : '窗口置顶');
   }
 
   function updateCountdownState() {
@@ -1918,7 +2423,8 @@
     const remaining = Math.max(0, countdownLocal.endAt - performance.now());
     setText(dom.countdownNum, (remaining / 1000).toFixed(1));
     const fraction = clamp(remaining / Math.max(1, countdownLocal.totalMs), 0, 1);
-    dom.countdownRing.style.setProperty('--remaining', fraction.toFixed(3));
+    const ratio = fraction.toFixed(3);
+    if (dom.countdownRing.style.getPropertyValue('--remaining') !== ratio) dom.countdownRing.style.setProperty('--remaining', ratio);
   }
 
   // ------------------------------------------------------------------ host messages
@@ -1977,6 +2483,53 @@
     }, true);
   }
 
+  function installLyricMessage(message) {
+    const identity = trackIdentity(message);
+    if (message.type === 'lyrics' && message.lyrics) {
+      resetRenderedLyric();
+      listManualUntil = 0;
+      lyrics = message.lyrics;
+      lyricsIdentity = identity;
+      emptyPreviewSentence = null;
+      browseRenderedActive = -2;
+      activeRenderKey = null;
+      emptyKind = null;
+      lastScrolledActive = -2;
+      lastListHighlightKey = null;
+      syncBilingualClass();
+      buildSentenceList();
+      syncLyricsView();
+      updateSentenceListHighlight(true);
+      syncLyricBrowse();
+      acceptVisualSnapshot({ reset: true });
+    } else {
+      lyrics = null;
+      lyricsIdentity = null;
+      clearLyricsDom();
+      syncBilingualClass();
+      syncLyricsView();
+    }
+    const ready = hasReadyLyrics();
+    setDisabled(dom.loopToggle, !ready);
+    updateNavigationUi(selectedSentenceIndex(), ready);
+  }
+
+  function receiveLyricMessage(message) {
+    const identity = trackIdentity(message);
+    if (olderTrack(identity)) return;
+    // A current message can still be delayed until connected if it contains
+    // lyrics, while a disconnect notification can be applied when disconnected.
+    if (sameTrackIdentity(identity) && (message.type === 'lyricsCleared' || state.connected)) {
+      if (pendingLyricMessage && sameTrackIdentity(trackIdentity(pendingLyricMessage))) pendingLyricMessage = null;
+      installLyricMessage(message);
+      return;
+    }
+    const pendingGeneration = pendingLyricMessage?.trackGeneration;
+    if (pendingGeneration != null && identity.trackGeneration != null &&
+        pendingGeneration > identity.trackGeneration) return;
+    pendingLyricMessage = message;
+  }
+
   function handleHostMessage(raw) {
     let message = raw;
     if (typeof message === 'string') {
@@ -1985,6 +2538,9 @@
     if (!message || typeof message !== 'object' || !message.type) return;
 
     switch (message.type) {
+      case 'localFonts':
+        updateLocalFonts(message);
+        break;
       case 'windowChrome':
         updateWindowChrome(message);
         break;
@@ -1992,24 +2548,8 @@
         updateState(message);
         break;
       case 'lyrics':
-        resetRenderedLyric();
-        listManualUntil = 0;
-        lyrics = message.lyrics || null;
-        activeRenderKey = null;
-        emptyKind = null;
-        lastScrolledActive = -2;
-        lastListHighlightKey = null;
-        syncBilingualClass();
-        buildSentenceList();
-        syncLyricsView();
-        updateSentenceListHighlight(true);
-        acceptVisualSnapshot({ reset: true });
-        break;
       case 'lyricsCleared':
-        lyrics = null;
-        clearLyricsDom();
-        syncBilingualClass();
-        syncLyricsView();
+        receiveLyricMessage(message);
         break;
       case 'notice':
         toast(message.kind || 'info', message.message || '');
@@ -2026,6 +2566,7 @@
 
   function showSettingsPage(page) {
     if (modal.saving) return;
+    if (page === 'appearance') requestLocalFonts();
     modal.side = null;
     updateCaptureFields();
     for (const tab of dom.settingsTabs.querySelectorAll('[role="tab"]')) {
@@ -2198,7 +2739,7 @@
   // Only the explicit play button sends a player-control message.
   let browseUi = null;
   let browseIndex = null;
-  let browseTrackKey = '';
+  let browseIdentity = null;
   let browseRenderedActive = -2;
   let browseWordEls = new Map();
   let browseAnimation = null;
@@ -2248,12 +2789,12 @@
     browseUi = { layer, prev, center, current, next, play, time, back };
     back.addEventListener('click', closeLyricBrowse);
     play.addEventListener('click', () => {
-      if (browseIndex === null || browseTrackKey !== state.trackKey || !hasReadyLyrics() ||
+      if (browseIndex === null || !matchesTrack(browseIdentity) || !hasReadyLyrics() ||
           !lyrics.sentences[browseIndex]) return;
       const index = browseIndex;
-      const trackKey = browseTrackKey;
+      const identity = browseIdentity;
       closeLyricBrowse();
-      send({ type: 'playSentence', index, trackKey });
+      sendForTrack({ type: 'playSentence', index }, identity);
     });
   }
 
@@ -2262,7 +2803,7 @@
     browseReturnTimer = 0;
     if (browseAnimation) { browseAnimation.cancel(); browseAnimation = null; }
     browseIndex = null;
-    browseTrackKey = '';
+    browseIdentity = null;
     browseRenderedActive = -2;
     browseWordEls.clear();
     browseWheelSum = 0;
@@ -2302,16 +2843,18 @@
       main.textContent = suppliedUntimedText(sentence, sentence.tokens || []) || sentence.plainText || sentence.text || '';
     }
     element.appendChild(main);
-    if (sentence.secondaryText) {
+    for (const [kind, content] of [['romanization', getRomanizationText(sentence)], ['translation', getTranslationText(sentence)]]) {
+      if (!content) continue;
       const secondary = document.createElement('div');
-      secondary.className = 'browse-secondary';
-      secondary.textContent = sentence.secondaryText;
+      secondary.className = 'browse-secondary' + (kind === 'translation' ? ' lyric-translation' : '');
+      secondary.textContent = content;
       element.appendChild(secondary);
     }
   }
 
   function renderLyricBrowse(direction = 0) {
-    if (browseIndex === null || !browseUi || !hasReadyLyrics() || browseTrackKey !== state.trackKey) {
+    window.LyriSyncNoteParticles?.hide();
+    if (browseIndex === null || !browseUi || !hasReadyLyrics() || !matchesTrack(browseIdentity)) {
       closeLyricBrowse();
       return;
     }
@@ -2342,7 +2885,7 @@
 
   function syncLyricBrowse() {
     if (browseIndex === null) return;
-    if (!hasReadyLyrics() || !state.connected || state.trackKey !== browseTrackKey) closeLyricBrowse();
+    if (!hasReadyLyrics() || !state.connected || !matchesTrack(browseIdentity)) closeLyricBrowse();
     else if (browseRenderedActive !== state.activeSentence) renderLyricBrowse();
   }
 
@@ -2367,7 +2910,7 @@
     browseWheelSum = 0;
     browseStepAt = now;
     browseIndex = next;
-    browseTrackKey = state.trackKey;
+    browseIdentity = trackIdentity();
     armBrowseReturn();
     renderLyricBrowse(direction);
   }
@@ -2417,6 +2960,30 @@
       applyAppearance();
       saveAppearance();
     });
+    dom.lyricFontFamily.addEventListener('change', () => {
+      appearance.fontFamily = localFontFamilies.has(dom.lyricFontFamily.value) ? dom.lyricFontFamily.value : '';
+      applyLocalFont();
+      saveAppearance();
+    });
+    dom.lyricComet.addEventListener('change', () => {
+      appearance.comet = dom.lyricComet.checked;
+      applyAppearance();
+      if (appearance.comet && !state.loopReplayPending) {
+        const p = visualClock.identity === visualIdentity() && Number.isFinite(visualClock.lastPaint)
+          ? visualClock.lastPaint : Number(state.positionMs) || 0;
+        updateWordProgress(p);
+      } else {
+        clearCometInk();
+      }
+      saveAppearance();
+    });
+    dom.lyricNoteParticles.addEventListener('change', () => {
+      appearance.noteParticles = dom.lyricNoteParticles.checked;
+      applyAppearance();
+      if (appearance.noteParticles && visualClock.identity === visualIdentity() &&
+          Number.isFinite(visualClock.lastPaint)) updateWordProgress(visualClock.lastPaint);
+      saveAppearance();
+    });
     dom.starEffects.addEventListener('change', () => {
       appearance.stars = dom.starEffects.checked;
       applyAppearance();
@@ -2425,6 +2992,8 @@
     dom.lyricLayoutMode.addEventListener('change', () => {
       appearance.lines = Number(dom.lyricLayoutMode.value);
       applyAppearance();
+      if (appearance.comet && !state.loopReplayPending) updateWordProgress(
+        visualClock.identity === visualIdentity() && Number.isFinite(visualClock.lastPaint) ? visualClock.lastPaint : Number(state.positionMs) || 0);
       saveAppearance();
     });
     dom.lyricFontScale.addEventListener('input', () => {
@@ -2443,21 +3012,20 @@
     dom.pictureFile.addEventListener('change', choosePicture);
     dom.clearPicture.addEventListener('click', clearPicture);
 
-    dom.playBtn.addEventListener('click', () => send({ type: 'togglePlay' }));
-    dom.prevBtn.addEventListener('click', () => send({ type: 'prevSentence' }));
-    dom.nextBtn.addEventListener('click', () => send({ type: 'nextSentence' }));
-    dom.countdownResume.addEventListener('click', () => send({ type: 'togglePlay' }));
+    dom.playBtn.addEventListener('click', () => sendForTrack({ type: 'togglePlay' }));
+    dom.prevBtn.addEventListener('click', () => sendForTrack({ type: 'prevSentence' }));
+    dom.nextBtn.addEventListener('click', () => sendForTrack({ type: 'nextSentence' }));
+    dom.countdownResume.addEventListener('click', () => sendForTrack({ type: 'togglePlay' }));
     dom.emptyRetry.addEventListener('click', () => send({ type: 'retryLyrics' }));
 
     dom.loopToggle.addEventListener('click', () => {
       if (!hasReadyLyrics()) return;
-      send({ type: 'setLoop', enabled: !state.loopEnabled });
+      sendForTrack({ type: 'setLoop', enabled: !state.loopEnabled });
     });
     dom.autopauseToggle.addEventListener('click', () => {
       send({ type: 'setAutoPause', enabled: !state.autoPauseEnabled });
     });
     dom.bilingualToggle.addEventListener('click', () => {
-      if (!hasReadyLyrics() || !state.lyricsHasSecondary) return;
       send({ type: 'setBilingual', enabled: !state.bilingualEnabled });
     });
     dom.pauseMinus.addEventListener('click', () => {
@@ -2508,13 +3076,13 @@
         if (tag === 'button') return;
         if (!state.connected) return;
         event.preventDefault();
-        send({ type: 'togglePlay' });
+        sendForTrack({ type: 'togglePlay' });
       } else if (event.key === '[') {
         event.preventDefault();
-        send({ type: 'prevSentence' });
+        sendForTrack({ type: 'prevSentence' });
       } else if (event.key === ']') {
         event.preventDefault();
-        send({ type: 'nextSentence' });
+        sendForTrack({ type: 'nextSentence' });
       }
     });
 
@@ -2528,9 +3096,11 @@
   function init() {
     bindUi();
     window.addEventListener('resize', cancelRowMotion, { passive: true });
-    document.addEventListener('visibilitychange', () => { if (document.hidden) cancelRowMotion(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) { cancelRowMotion(); window.LyriSyncNoteParticles?.hide(); }
+    });
     window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', event => {
-      if (event.matches) { cancelRowMotion(); measureFocusLayout(); }
+      if (event.matches) { cancelRowMotion(); measureFocusLayout(); window.LyriSyncNoteParticles?.hide(); }
     });
     if (typeof ResizeObserver === 'function') {
       focusObserver = new ResizeObserver(measureFocusLayout);
@@ -2538,17 +3108,14 @@
     }
     readAppearance();
     applyAppearance();
+    if (appearance.timeline) renderTimeline(null);
     void restorePicture();
     if (webview) webview.addEventListener('message', (event) => handleHostMessage(event.data));
     else window.addEventListener('message', (event) => handleHostMessage(event.data));
     window.setInterval(updateCountdownFrame, 50);
     updateState(state);
-    // Small read-only test hook for local QA; it cannot reach the host except via send().
-    window.__lyrisync = {
-      getState: () => JSON.parse(JSON.stringify(state)),
-      getLyrics: () => lyrics,
-    };
     send({ type: 'ready' });
+    if (appearance.fontFamily) requestLocalFonts();
   }
 
   init();

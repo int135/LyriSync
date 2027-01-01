@@ -68,9 +68,7 @@
 
 
     <section id="timeline-card" class="card timeline-card" aria-label="逐词时间轴">
-          <div id="word-timeline" class="word-timeline">
-            <div class="timeline-empty">载入逐词歌词后，这里会显示每个词的时刻与时长。</div>
-          </div>
+          <div id="word-timeline" class="word-timeline"></div>
     </section>
 
     <main class="layout">
@@ -84,7 +82,6 @@
             <div class="badge-row">
               <span id="loop-badge" class="badge badge-violet hidden">单句循环</span>
               <span id="pause-badge" class="badge badge-amber hidden">句末停 <span id="pause-badge-seconds">5</span>s</span>
-              <span id="script-badge" class="badge badge-plain hidden">逐词</span>
               <span id="variant-badge" class="badge badge-variant hidden"></span>
             </div>
           </div>
@@ -109,8 +106,8 @@
             </div>
           </div>
 
-          <div id="countdown" class="countdown hidden" role="status" aria-live="assertive">
-            <div id="countdown-ring" class="countdown-ring"><span id="countdown-num">5.0</span></div>
+          <div id="countdown" class="countdown hidden" role="status" aria-live="polite">
+            <div id="countdown-ring" class="countdown-ring" aria-hidden="true"><span id="countdown-num">5.0</span></div>
             <div class="countdown-copy">
               <div class="countdown-title" id="countdown-title">休息一下，马上继续</div>
               <div class="countdown-sub" id="countdown-sub">倒计时结束后自动播放下一句</div>
@@ -231,7 +228,7 @@
             <span class="mode-icon">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h9M8.5 4v2M6 6c0 4 2.2 6.4 6 8M5 14c2.6 0 5-1.6 6.5-4"/><path d="M14 20l3.2-8 3.2 8M15.2 17.2h4"/></svg>
             </span>
-            <span class="mode-copy"><strong>双语歌词</strong><small>英文译文 · 粤语拼音</small></span>
+            <span class="mode-copy"><strong>双语歌词</strong><small>译文和读音（有数据时）</small></span>
             <span class="switch" aria-hidden="true"><i></i></span>
           </button>
           <div class="stepper-row">
@@ -263,6 +260,12 @@
           </select>
         </div>
         <div class="background-opacity-row">
+          <label for="lyric-font-family">歌词字体</label>
+          <select id="lyric-font-family" title="只使用这台电脑已安装的字体">
+            <option value="">系统默认</option>
+          </select>
+        </div>
+        <div class="background-opacity-row">
           <label for="lyric-font-scale">歌词字号</label>
           <input id="lyric-font-scale" type="range" min="70" max="120" step="1" value="85">
           <output id="lyric-font-scale-label" for="lyric-font-scale">85%</output>
@@ -271,6 +274,8 @@
           <button id="reset-font-scale" class="btn-ghost" type="button">恢复默认字号</button>
         </div>
         <label class="star-option" for="timeline-visibility"><span>显示逐词时间轴</span><input type="checkbox" id="timeline-visibility" role="switch" checked></label>
+        <label class="star-option" for="lyric-note-particles" title="在唱到的字或词上方弹出一枚轻盈音符，五种图形依真实时间轮流出现。"><span>音符粒子</span><input type="checkbox" id="lyric-note-particles" role="switch"></label>
+        <label class="star-option" for="lyric-comet" title="唱过的词及其注音一起渐淡，整句辅助文字随播放退场，未唱的词保持可读。"><span>歌词彗星拖尾</span><input type="checkbox" id="lyric-comet" role="switch"></label>
         <label class="star-option" for="star-effects"><span>星空背景特效</span><input type="checkbox" id="star-effects" role="switch"></label>
         <div class="background-opacity-row">
           <label for="picture-opacity">背景图片不透明度</label>
@@ -307,6 +312,7 @@
   </div>
 
   <script src="starfield.js"></script>
+  <script src="note-particles.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

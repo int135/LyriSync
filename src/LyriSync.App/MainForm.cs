@@ -33,19 +33,26 @@ internal sealed class MainForm : Form
     private readonly Channel<HostEvent> _events = Channel.CreateUnbounded<HostEvent>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private readonly SemaphoreSlim _wake = new(0, 1);
-    private readonly Dictionary<string, LyricsDocument> _lyricsCache = new(StringComparer.Ordinal);
+    private readonly RecentLyricsCache _lyricsCache = new(8);
     private readonly object _settingsLock = new();
 
     private volatile bool _webReady;
     private volatile string? _hotkeyError;
     private bool _started;
     private bool _closing;
+    private bool _listingLocalFonts;
+    private bool _fontListRequested;
+    private bool _refreshLocalFonts;
     private Task? _monitorTask;
 
     // All fields below are owned by the single monitor loop, except where noted.
     private PlaybackSnapshot _snapshot = Disconnected();
     private string _trackKey = "";
     private int _trackGeneration;
+    private long _trackDurationMs;
+    private bool _lyricsHasSecondary;
+    private object? _lastStateMetadata;
+    private long _lastStateMetadataTick;
     private string _lyricsStatus = "idle";
     private string? _lyricsNote;
     private int _scanAttempts;
@@ -324,7 +331,7 @@ internal sealed class MainForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "LyriSync · QQ 音乐跟唱助手";
         FormBorderStyle = FormBorderStyle.None;
-        BackColor = Color.FromArgb(8, 8, 8);
+        BackColor = Color.Black;
         ForeColor = Color.White;
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(1100, 740);
@@ -340,7 +347,7 @@ internal sealed class MainForm : Form
         }
 
         _webView.Dock = DockStyle.Fill;
-        _webView.DefaultBackgroundColor = Color.FromArgb(8, 8, 8);
+        _webView.DefaultBackgroundColor = Color.Black;
         _webView.AllowExternalDrop = false;
         _webView.ZoomFactor = 1.0;
         Controls.Add(_webView);
@@ -379,14 +386,16 @@ internal sealed class MainForm : Form
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LyriSync", "WebView2");
         Directory.CreateDirectory(dataDir);
         CoreWebView2Environment environment;
-        if (string.IsNullOrEmpty(Program.DebugBrowserArguments))
-        {
-            environment = await CoreWebView2Environment.CreateAsync(null, dataDir);
-        }
-        else
+#if DEBUG
+        if (!string.IsNullOrEmpty(Program.DebugBrowserArguments))
         {
             var options = new CoreWebView2EnvironmentOptions(Program.DebugBrowserArguments);
             environment = await CoreWebView2Environment.CreateAsync(null, dataDir, options);
+        }
+        else
+#endif
+        {
+            environment = await CoreWebView2Environment.CreateAsync(null, dataDir);
         }
         await _webView.EnsureCoreWebView2Async(environment);
 
@@ -395,7 +404,11 @@ internal sealed class MainForm : Form
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.IsZoomControlEnabled = false;
         core.Settings.AreBrowserAcceleratorKeysEnabled = true;
+#if DEBUG
         core.Settings.AreDevToolsEnabled = true;
+#else
+        core.Settings.AreDevToolsEnabled = false;
+#endif
         core.WebMessageReceived += OnWebMessageReceived;
 
         var assetsDir = Path.Combine(AppContext.BaseDirectory, "assets");
@@ -409,6 +422,13 @@ internal sealed class MainForm : Form
 
     protected override void WndProc(ref Message m)
     {
+        const int WmFontChange = 0x001D;
+        if (m.Msg == WmFontChange && _fontListRequested && _webReady && !_closing)
+        {
+            // A font may be installed/removed while the appearance page is still open.
+            if (_listingLocalFonts) _refreshLocalFonts = true;
+            else _ = ReportLocalFontsAsync();
+        }
         if (m.Msg == WmNcCalcSize)
         {
             // Entire outer frame belongs to the black client surface.
@@ -484,6 +504,13 @@ internal sealed class MainForm : Form
                     _webReady = true;
                     ReportWindowChrome(force: true);
                     Enqueue(new UiCommandEvent("sync", root.Clone()));
+                    break;
+                case "requestLocalFonts":
+                    if (IsLocalFontRequestPage(e.Source))
+                    {
+                        _fontListRequested = true;
+                        _ = ReportLocalFontsAsync();
+                    }
                     break;
                 case "windowMinimize":
                     WindowState = FormWindowState.Minimized;
@@ -615,6 +642,58 @@ internal sealed class MainForm : Form
         _lastNotice = message;
         _lastNoticeUtc = now;
         PostToWeb(new { type = "notice", kind, message });
+    }
+
+    private static bool IsLocalFontRequestPage(string? url) =>
+        string.Equals(url, "https://appassets.local/index.html", StringComparison.OrdinalIgnoreCase);
+
+    // Only family names leave GDI+; no font file is read into or bundled with the UI.
+    internal static string[] ReadLocalFontFamilies()
+    {
+        using var installed = new System.Drawing.Text.InstalledFontCollection();
+        var names = new SortedSet<string>(StringComparer.CurrentCultureIgnoreCase);
+        var families = installed.Families;
+        try
+        {
+            foreach (var family in families)
+            {
+                var name = family.Name;
+                if (!string.IsNullOrWhiteSpace(name) && name.Length <= 128 &&
+                    name[0] != '@' && !name.Any(char.IsControl))
+                    names.Add(name);
+            }
+        }
+        finally
+        {
+            foreach (var family in families) family.Dispose();
+        }
+        return names.ToArray();
+    }
+
+    private async Task ReportLocalFontsAsync()
+    {
+        if (_listingLocalFonts || _closing || !_webReady) return;
+        _listingLocalFonts = true;
+        string[] families = [];
+        var available = false;
+        try
+        {
+            families = await Task.Run(ReadLocalFontFamilies);
+            available = true;
+        }
+        catch (Exception)
+        {
+            // A failed inventory is not evidence that a saved font was uninstalled.
+        }
+        finally { _listingLocalFonts = false; }
+        if (_refreshLocalFonts)
+        {
+            _refreshLocalFonts = false;
+            await ReportLocalFontsAsync();
+            return;
+        }
+        if (!_closing && !IsDisposed && IsLocalFontRequestPage(_webView.Source?.AbsoluteUri))
+            PostToWeb(new { type = "localFonts", available, families });
     }
 
     private void PostToWeb(object message)
@@ -816,36 +895,43 @@ internal sealed class MainForm : Form
     {
         var connected = _snapshot.Connected && !string.IsNullOrWhiteSpace(_snapshot.Title);
         var key = connected ? MakeTrackKey(_snapshot) : "";
-        if (key == _trackKey) return;
+        if (key == _trackKey && PlaybackTrackSafety.DurationMatches(_trackDurationMs, _snapshot.DurationMs))
+        {
+            if (connected && _snapshot.DurationMs > 0) _trackDurationMs = _snapshot.DurationMs;
+            return;
+        }
 
         _trackKey = key;
+        _trackDurationMs = connected ? _snapshot.DurationMs : 0;
         _trackGeneration++;
         CancelCurrentScan();
         _scanAttempts = 0;
         _lyricsNote = null;
         _lyrics = null;
+        _lyricsHasSecondary = false;
         _nextScanAt = now;
 
         if (!connected)
         {
             _lyricsStatus = "idle";
             _engine.SetLyrics(null);
-            PostToWeb(new { type = "lyricsCleared", trackKey = "" });
+            PostToWeb(new { type = "lyricsCleared", trackKey = "", trackGeneration = _trackGeneration, durationMs = _trackDurationMs });
             return;
         }
 
-        if (_lyricsCache.TryGetValue(key, out var cached))
+        if (_lyricsCache.TryGet(key, _trackDurationMs, out var cached))
         {
             _lyrics = cached;
+            _lyricsHasSecondary = cached.HasSecondary;
             _lyricsStatus = "ready";
             _engine.SetLyrics(cached);
-            PostToWeb(new { type = "lyrics", trackKey = key, lyrics = cached });
+            PostToWeb(new { type = "lyrics", trackKey = key, trackGeneration = _trackGeneration, durationMs = _trackDurationMs, lyrics = cached });
         }
         else
         {
             _lyricsStatus = "scanning";
             _engine.SetLyrics(null);
-            PostToWeb(new { type = "lyricsCleared", trackKey = key });
+            PostToWeb(new { type = "lyricsCleared", trackKey = key, trackGeneration = _trackGeneration, durationMs = _trackDurationMs });
         }
     }
 
@@ -891,7 +977,19 @@ internal sealed class MainForm : Form
             {
                 result = _reader.Scan(title, artist, token);
                 if (result.Lyrics is not null && !token.IsCancellationRequested)
+                {
                     _cacheReader.AttachCompanion(result.Lyrics, title, artist, album, durationMs, token);
+                    if (result.Lyrics.Variant != "original")
+                    {
+                        // Memory can temporarily contain only an auxiliary QRC (for
+                        // example a romanization whose metadata outranks a compilation
+                        // original). Let the filename-labelled disk copy recover the
+                        // real original before accepting a derived-only document.
+                        var cacheOriginal = _cacheReader.Scan(title, artist, album, durationMs, token);
+                        if (cacheOriginal.Lyrics is { Variant: "original" })
+                            result = cacheOriginal;
+                    }
+                }
                 if (result.Lyrics is null && !result.Cancelled && !token.IsCancellationRequested)
                 {
                     var memoryError = result.Error;
@@ -961,15 +1059,54 @@ internal sealed class MainForm : Form
         }
     }
 
-    private async Task NavigateSentenceAsync(int delta, CancellationToken cancellationToken)
+    private async Task<PlaybackSnapshot> RequireCurrentTrackAsync(
+        PlaybackSnapshot expected, CancellationToken cancellationToken)
+    {
+        var current = await _smtc.PollAsync(cancellationToken);
+        _snapshot = current;
+        var expectedKey = expected.Connected ? MakeTrackKey(expected) : "";
+        var currentKey = current.Connected ? MakeTrackKey(current) : "";
+        if (!PlaybackTrackSafety.Matches(expectedKey, expected.DurationMs, currentKey, current.DurationMs) ||
+            !PlaybackTrackSafety.Matches(_trackKey, _trackDurationMs, currentKey, current.DurationMs))
+        {
+            HandleTrackChange(DateTime.UtcNow);
+            throw new TrackChangedException();
+        }
+        if (current.DurationMs > 0) _trackDurationMs = current.DurationMs;
+        return current;
+    }
+
+    private async Task<PlaybackSnapshot?> ReadUiTrackAsync(JsonElement payload, CancellationToken cancellationToken)
+    {
+        if (!_snapshot.Connected ||
+            !payload.TryGetProperty("trackKey", out var key) || key.ValueKind != JsonValueKind.String ||
+            key.GetString() != _trackKey ||
+            (payload.TryGetProperty("trackGeneration", out _) &&
+                (!TryGetInt(payload, "trackGeneration", out var generation) || generation != _trackGeneration)) ||
+            (TryGetLong(payload, "durationMs", out var duration) &&
+                !PlaybackTrackSafety.DurationMatches(_trackDurationMs, duration)))
+            return null;
+
+        return await RequireCurrentTrackAsync(_snapshot, cancellationToken);
+    }
+
+    private async Task NavigateSentenceAsync(int delta, CancellationToken cancellationToken, PlaybackSnapshot? current = null)
     {
         if (_lyrics is null)
         {
             SendNotice("info", "逐词歌词尚未就绪。");
             return;
         }
-        var actions = _engine.SkipSentence(delta, _snapshot, DateTime.UtcNow);
-        await ExecuteActionsAsync(actions, _snapshot, cancellationToken);
+        try
+        {
+            current ??= await RequireCurrentTrackAsync(_snapshot, cancellationToken);
+            var actions = _engine.SkipSentence(delta, current, DateTime.UtcNow);
+            await ExecuteActionsAsync(actions, current, cancellationToken);
+        }
+        catch (TrackChangedException)
+        {
+            // A queued shortcut must not seek into a different song.
+        }
     }
 
     private async Task HandleUiCommandAsync(UiCommandEvent command, CancellationToken cancellationToken)
@@ -981,54 +1118,40 @@ internal sealed class MainForm : Form
             {
                 case "sync":
                     SendLyricsIfReady();
-                    await PushStateAsync(_snapshot, now);
+                    await PushStateAsync(_snapshot, now, full: true);
                     break;
                 case "togglePlay":
-                    await ExecuteActionsAsync(_engine.TogglePlay(_snapshot), _snapshot, cancellationToken);
+                {
+                    if (_snapshot.Connected)
+                    {
+                        // Legacy control callers without a visible identity still validate the
+                        // snapshot before applying their intent.
+                        var current = command.Payload.TryGetProperty("trackKey", out _)
+                            ? await ReadUiTrackAsync(command.Payload, cancellationToken)
+                            : await RequireCurrentTrackAsync(_snapshot, cancellationToken);
+                        if (current is not null)
+                            await ExecuteActionsAsync(_engine.TogglePlay(current), current, cancellationToken);
+                    }
                     break;
+                }
 
                 case "seekPosition":
                 {
-                    if (!command.Payload.TryGetProperty("trackKey", out var seekKey) ||
-                        seekKey.ValueKind != JsonValueKind.String ||
-                        !TryGetLong(command.Payload, "durationMs", out var seekDuration) ||
-                        !TryGetLong(command.Payload, "positionMs", out var seekPosition))
-                        break;
-
-                    // A queued drag must not reposition a different song.
-                    var current = await _smtc.PollAsync(cancellationToken);
-                    if (!current.Connected || current.DurationMs <= 0 ||
-                        seekKey.GetString() != _trackKey ||
-                        seekKey.GetString() != MakeTrackKey(current) ||
-                        seekDuration != current.DurationMs)
-                    {
-                        _snapshot = current;
-                        SendNotice("info", "歌曲或时长已变化，请重新选择位置。");
-                        break;
-                    }
-
-                    _snapshot = current;
-                    await ExecuteActionsAsync(
-                        _engine.SeekToPosition(seekPosition, current, DateTime.UtcNow),
-                        current, cancellationToken);
+                    if (TryGetLong(command.Payload, "positionMs", out var seekPosition) &&
+                        TryGetLong(command.Payload, "durationMs", out var seekDuration) &&
+                        await ReadUiTrackAsync(command.Payload, cancellationToken) is { DurationMs: > 0 } current &&
+                        seekDuration == current.DurationMs)
+                        await ExecuteActionsAsync(_engine.SeekToPosition(seekPosition, current, DateTime.UtcNow),
+                            current, cancellationToken);
                     break;
                 }
+
                 case "playSentence":
                 {
                     if (!TryGetInt(command.Payload, "index", out var playIndex) ||
-                        !command.Payload.TryGetProperty("trackKey", out var playKey) ||
-                        playKey.ValueKind != JsonValueKind.String)
-                        break;
-                    var current = await _smtc.PollAsync(cancellationToken);
-                    if (!current.Connected || playKey.GetString() != _trackKey ||
-                        playKey.GetString() != MakeTrackKey(current) ||
+                        await ReadUiTrackAsync(command.Payload, cancellationToken) is not { } current ||
                         _lyrics is null || playIndex < 0 || playIndex >= _lyrics.Sentences.Count)
-                    {
-                        _snapshot = current;
-                        SendNotice("info", "歌曲已变化，请重新选择要播放的歌词。");
                         break;
-                    }
-                    _snapshot = current;
                     var actions = _engine.SeekToSentence(playIndex, current, DateTime.UtcNow)
                         .Select(action => action.Kind == EngineActionKind.Seek
                             ? action with { PlayAfter = true, Reason = "browse-play-sentence" }
@@ -1037,29 +1160,31 @@ internal sealed class MainForm : Form
                     break;
                 }
                 case "seekSentence":
-                    if (TryGetInt(command.Payload, "index", out var index))
+                    if (TryGetInt(command.Payload, "index", out var index) &&
+                        await ReadUiTrackAsync(command.Payload, cancellationToken) is { } sentenceTrack)
                         await ExecuteActionsAsync(
-                            _engine.SeekToSentence(index, _snapshot, now), _snapshot, cancellationToken);
+                            _engine.SeekToSentence(index, sentenceTrack, DateTime.UtcNow), sentenceTrack, cancellationToken);
                     break;
                 case "seekWord":
                     if (TryGetInt(command.Payload, "sentenceIndex", out var sentenceIndex) &&
-                        TryGetInt(command.Payload, "tokenIndex", out var tokenIndex))
+                        TryGetInt(command.Payload, "tokenIndex", out var tokenIndex) &&
+                        await ReadUiTrackAsync(command.Payload, cancellationToken) is { } wordTrack)
                         await ExecuteActionsAsync(
-                            _engine.SeekToWord(sentenceIndex, tokenIndex, _snapshot, now),
-                            _snapshot, cancellationToken);
+                            _engine.SeekToWord(sentenceIndex, tokenIndex, wordTrack, DateTime.UtcNow),
+                            wordTrack, cancellationToken);
                     break;
                 case "prevSentence":
-                    await NavigateSentenceAsync(-1, cancellationToken);
-                    break;
                 case "nextSentence":
-                    await NavigateSentenceAsync(1, cancellationToken);
+                    if (await ReadUiTrackAsync(command.Payload, cancellationToken) is { } navigationTrack)
+                        await NavigateSentenceAsync(command.Type == "prevSentence" ? -1 : 1, cancellationToken, navigationTrack);
                     break;
                 case "setLoop":
                 {
+                    if (await ReadUiTrackAsync(command.Payload, cancellationToken) is not { } current) break;
                     var enabled = GetBool(command.Payload, "enabled");
                     if (enabled && _lyrics is null) SendNotice("info", "逐词歌词尚未就绪。");
-                    var actions = _engine.SetLoop(enabled, _snapshot, now);
-                    await ExecuteActionsAsync(actions, _snapshot, cancellationToken);
+                    var actions = _engine.SetLoop(enabled, current, DateTime.UtcNow);
+                    await ExecuteActionsAsync(actions, current, cancellationToken);
                     break;
                 }
                 case "setAutoPause":
@@ -1105,6 +1230,10 @@ internal sealed class MainForm : Form
                     break;
             }
         }
+        catch (TrackChangedException)
+        {
+            // The original command has been invalidated by a song change.
+        }
         catch (OperationCanceledException)
         {
             throw;
@@ -1134,12 +1263,13 @@ internal sealed class MainForm : Form
             if (!ReferenceEquals(document, _lyrics) && document.Variant != "romanization") _phonetics.Annotate(document);
             document.TrackKey = _trackKey;
             _lyrics = document;
-            _lyricsCache[_trackKey] = document;
+            _lyricsHasSecondary = document.HasSecondary;
+            _lyricsCache.Put(_trackKey, _trackDurationMs, document);
             _lyricsStatus = "ready";
             _lyricsNote = null;
             _scanAttempts = 0;
             _engine.RefreshLyrics(document);
-            PostToWeb(new { type = "lyrics", trackKey = _trackKey, lyrics = document });
+            PostToWeb(new { type = "lyrics", trackKey = _trackKey, trackGeneration = _trackGeneration, durationMs = _trackDurationMs, lyrics = document });
             return;
         }
 
@@ -1168,9 +1298,9 @@ internal sealed class MainForm : Form
     private void SendLyricsIfReady()
     {
         if (_lyrics is { } document)
-            PostToWeb(new { type = "lyrics", trackKey = _trackKey, lyrics = document });
+            PostToWeb(new { type = "lyrics", trackKey = _trackKey, trackGeneration = _trackGeneration, durationMs = _trackDurationMs, lyrics = document });
         else
-            PostToWeb(new { type = "lyricsCleared", trackKey = _trackKey });
+            PostToWeb(new { type = "lyricsCleared", trackKey = _trackKey, trackGeneration = _trackGeneration, durationMs = _trackDurationMs });
     }
 
     private async Task ExecuteActionsAsync(
@@ -1180,20 +1310,25 @@ internal sealed class MainForm : Form
         {
             try
             {
+                await RequireCurrentTrackAsync(snapshot, cancellationToken);
                 switch (action.Kind)
                 {
                     case EngineActionKind.Play:
-                        if (!await EnsurePlayingAsync(cancellationToken))
+                        if (!await EnsurePlayingAsync(snapshot, cancellationToken))
                             SendNotice("error", "无法恢复 QQ 音乐播放，请手动点击播放。");
                         break;
                     case EngineActionKind.Pause:
-                        if (!await EnsurePausedAsync(cancellationToken))
+                        if (!await EnsurePausedAsync(snapshot, cancellationToken))
                             SendNotice("error", "无法暂停 QQ 音乐，请检查客户端状态。");
                         break;
                     case EngineActionKind.Seek:
                     {
                         var targetSeconds = ClampSeekSecond(action.TargetMs, snapshot.DurationMs);
-                        if (!action.PlayAfter) await _smtc.PauseAsync();
+                        if (!action.PlayAfter)
+                        {
+                            await _smtc.PauseAsync();
+                            await RequireCurrentTrackAsync(snapshot, cancellationToken);
+                        }
                         if (!await QqMusicCli.SeekToSecondsAsync(targetSeconds, cancellationToken))
                         {
                             if (action.Reason == "seek-position") _engine.PositionSeekFailed(snapshot);
@@ -1203,24 +1338,13 @@ internal sealed class MainForm : Form
 
                         if (action.PlayAfter)
                         {
-                            if (action.Reason == "browse-play-sentence")
-                            {
-                                // This explicit play intent is valid only for the song selected
-                                // in the browse view, not a song that changed during positioning.
-                                var current = await _smtc.PollAsync(cancellationToken);
-                                _snapshot = current;
-                                if (!current.Connected || MakeTrackKey(current) != MakeTrackKey(snapshot))
-                                {
-                                    SendNotice("info", "歌曲已变化，取消浏览歌词的播放请求。");
-                                    break;
-                                }
-                            }
+                            await RequireCurrentTrackAsync(snapshot, cancellationToken);
                             // Do not block the monitor loop waiting for SMTC to publish the new
                             // position: QQ Music can take nearly a second to refresh timeline
                             // properties, which would make every loop restart feel sluggish.
                             // The engine suppresses stale-boundary handling until the target
                             // is reached (or its 5-second safety window expires).
-                            if (!await EnsurePlayingAsync(cancellationToken))
+                            if (!await EnsurePlayingAsync(snapshot, cancellationToken))
                                 SendNotice("error", "跳转后无法恢复播放。");
                         }
                         else
@@ -1228,14 +1352,19 @@ internal sealed class MainForm : Form
                             // QQ Music's /seekto works in whole seconds and restarts playback. If
                             // the user was paused, let it play through the fractional remainder
                             // of the requested second, then pause exactly at the requested word/line.
-                            await WaitForSeekEffectAsync(targetSeconds, cancellationToken);
-                            await WaitUntilPositionAtLeastAsync(action.TargetMs, cancellationToken);
-                            if (!await EnsurePausedAsync(cancellationToken))
+                            await WaitForSeekEffectAsync(targetSeconds, snapshot, cancellationToken);
+                            await WaitUntilPositionAtLeastAsync(action.TargetMs, snapshot, cancellationToken);
+                            await RequireCurrentTrackAsync(snapshot, cancellationToken);
+                            if (!await EnsurePausedAsync(snapshot, cancellationToken))
                                 SendNotice("error", "跳转后无法保持暂停状态。");
                         }
                         break;
                     }
                 }
+            }
+            catch (TrackChangedException)
+            {
+                return;
             }
             catch (OperationCanceledException)
             {
@@ -1249,9 +1378,10 @@ internal sealed class MainForm : Form
         }
     }
 
-    private async Task<bool> EnsurePlayingAsync(CancellationToken cancellationToken)
+    private async Task<bool> EnsurePlayingAsync(PlaybackSnapshot expected, CancellationToken cancellationToken)
     {
         if (await _smtc.PlayAsync()) return true;
+        await RequireCurrentTrackAsync(expected, cancellationToken);
         try
         {
             return await QqMusicCli.PlayAsync(cancellationToken);
@@ -1262,9 +1392,10 @@ internal sealed class MainForm : Form
         }
     }
 
-    private async Task<bool> EnsurePausedAsync(CancellationToken cancellationToken)
+    private async Task<bool> EnsurePausedAsync(PlaybackSnapshot expected, CancellationToken cancellationToken)
     {
         if (await _smtc.PauseAsync()) return true;
+        await RequireCurrentTrackAsync(expected, cancellationToken);
         try
         {
             return await QqMusicCli.PauseAsync(cancellationToken);
@@ -1286,7 +1417,7 @@ internal sealed class MainForm : Form
         return seconds;
     }
 
-    private async Task<bool> WaitForSeekEffectAsync(int targetSeconds, CancellationToken cancellationToken)
+    private async Task<bool> WaitForSeekEffectAsync(int targetSeconds, PlaybackSnapshot expected, CancellationToken cancellationToken)
     {
         var started = DateTime.UtcNow;
         var targetMs = targetSeconds * 1000.0;
@@ -1294,86 +1425,119 @@ internal sealed class MainForm : Form
         {
             cancellationToken.ThrowIfCancellationRequested();
             await Task.Delay(60, cancellationToken);
-            var sample = await _smtc.PollAsync(cancellationToken);
-            if (!sample.Connected) return false;
+            var sample = await RequireCurrentTrackAsync(expected, cancellationToken);
             if (Math.Abs(sample.PositionMs - targetMs) <= 1150) return true;
         }
         return false;
     }
 
-    private async Task WaitUntilPositionAtLeastAsync(long targetMs, CancellationToken cancellationToken)
+    private async Task WaitUntilPositionAtLeastAsync(long targetMs, PlaybackSnapshot expected, CancellationToken cancellationToken)
     {
         var started = DateTime.UtcNow;
         while ((DateTime.UtcNow - started).TotalMilliseconds < 1800)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var sample = await _smtc.PollAsync(cancellationToken);
-            if (!sample.Connected) return;
+            var sample = await RequireCurrentTrackAsync(expected, cancellationToken);
             if (sample.PositionMs >= targetMs - 30) return;
             await Task.Delay(40, cancellationToken);
         }
     }
 
-    private Task PushStateAsync(PlaybackSnapshot snapshot, DateTime now)
+    private Task PushStateAsync(PlaybackSnapshot snapshot, DateTime now, bool full = false)
     {
+        if (!_webReady || _closing) return Task.CompletedTask;
         var display = PresentSnapshot(snapshot, now);
         var view = _engine.GetView(display, now);
-        HotkeyBinding prev, next;
-        bool topmost;
-        bool bilingualEnabled;
+        uint prevModifiers, prevKey, nextModifiers, nextKey;
+        bool topmost, bilingualEnabled;
         lock (_settingsLock)
         {
-            prev = Copy(_settings.Prev);
-            next = Copy(_settings.Next);
+            prevModifiers = _settings.Prev.Modifiers;
+            prevKey = _settings.Prev.VirtualKey;
+            nextModifiers = _settings.Next.Modifiers;
+            nextKey = _settings.Next.VirtualKey;
             topmost = _settings.Topmost;
             bilingualEnabled = _settings.BilingualEnabled;
         }
 
-        var state = new
+        var metadata = new
         {
-            type = "state",
-            connected = snapshot.Connected,
-            playing = snapshot.IsPlaying,
-            status = snapshot.Status,
-            title = snapshot.Title,
-            artist = snapshot.Artist,
-            album = snapshot.Album,
-            positionMs = display.PositionMs,
-            positionCapturedAtUtc = display.CapturedAtUtc,
-            timelineUpdatedAtUtc = display.TimelineUpdatedAtUtc,
-            playbackRate = display.PlaybackRate is double rate && double.IsFinite(rate) && rate > 0 ? (double?)rate : null,
-            durationMs = snapshot.DurationMs,
-            trackKey = _trackKey,
-            lyricsStatus = _lyricsStatus,
-            lyricsNote = _lyricsNote,
-            lyricsSource = _lyrics?.Source ?? "",
-            lyricsVariant = _lyrics?.Variant ?? "",
-            lyricsVariantLabel = _lyrics?.VariantLabel ?? "",
-            totalSentences = _lyrics?.Sentences.Count ?? 0,
-            activeSentence = view.ActiveSentence,
-            cursorSentence = view.CursorSentence,
-            loopReplayPending = view.LoopReplayPending,
-            loopReplayEpoch = view.LoopReplayEpoch,
-            loopEnabled = view.LoopEnabled,
-            loopSentence = view.LoopSentence,
-            autoPauseEnabled = view.AutoPauseEnabled,
-            pauseSeconds = Math.Round(view.PauseSeconds, 2),
-            countdownActive = view.CountdownActive,
-            countdownMode = view.CountdownMode,
-            countdownRemainingMs = view.CountdownRemainingMs,
-            hotkeys = new
-            {
-                prev = BuildHotkeyView(prev),
-                next = BuildHotkeyView(next),
-            },
-            hotkeysError = _hotkeyError,
-            topmost,
-            bilingualEnabled,
-            lyricsHasSecondary = _lyrics?.HasSecondary ?? false,
-            lyricsSecondaryLabel = _lyrics?.SecondaryLabel ?? "",
-            mtcError = _smtc.LastError ?? "",
-            appVersion = AppVersion,
+            snapshot.Status,
+            snapshot.Title,
+            snapshot.Artist,
+            snapshot.Album,
+            LyricsStatus = _lyricsStatus,
+            LyricsNote = _lyricsNote,
+            LyricsSource = _lyrics?.Source ?? "",
+            LyricsVariant = _lyrics?.Variant ?? "",
+            LyricsVariantLabel = _lyrics?.VariantLabel ?? "",
+            TotalSentences = _lyrics?.Sentences.Count ?? 0,
+            view.AutoPauseEnabled,
+            PauseSeconds = Math.Round(view.PauseSeconds, 2),
+            prevModifiers, prevKey, nextModifiers, nextKey,
+            HotkeysError = _hotkeyError,
+            topmost, bilingualEnabled,
+            LyricsHasSecondary = _lyricsHasSecondary,
+            LyricsSecondaryLabel = _lyrics?.SecondaryLabel ?? "",
+            MtcError = _smtc.LastError ?? "",
         };
+
+        var state = new Dictionary<string, object?>
+        {
+            ["type"] = "state",
+            ["connected"] = snapshot.Connected,
+            ["playing"] = snapshot.IsPlaying,
+            ["positionMs"] = display.PositionMs,
+            ["positionCapturedAtUtc"] = display.CapturedAtUtc,
+            ["timelineUpdatedAtUtc"] = display.TimelineUpdatedAtUtc,
+            ["playbackRate"] = display.PlaybackRate is double rate && double.IsFinite(rate) && rate > 0 ? (double?)rate : null,
+            ["durationMs"] = snapshot.DurationMs,
+            ["trackKey"] = _trackKey,
+            ["trackGeneration"] = _trackGeneration,
+            ["activeSentence"] = view.ActiveSentence,
+            ["cursorSentence"] = view.CursorSentence,
+            ["loopReplayPending"] = view.LoopReplayPending,
+            ["loopReplayEpoch"] = view.LoopReplayEpoch,
+            ["loopEnabled"] = view.LoopEnabled,
+            ["loopSentence"] = view.LoopSentence,
+            ["countdownActive"] = view.CountdownActive,
+            ["countdownMode"] = view.CountdownMode,
+            ["countdownRemainingMs"] = view.CountdownRemainingMs,
+        };
+
+        // Ready/sync sends a full initial snapshot. A sparse recovery keyframe
+        // also repairs metadata if a WebView delivery was missed during navigation.
+        var metadataTick = Environment.TickCount64;
+        if (full || _lastStateMetadata is null || !_lastStateMetadata.Equals(metadata) ||
+            metadataTick - _lastStateMetadataTick >= 3000)
+        {
+            state["status"] = metadata.Status;
+            state["title"] = metadata.Title;
+            state["artist"] = metadata.Artist;
+            state["album"] = metadata.Album;
+            state["lyricsStatus"] = metadata.LyricsStatus;
+            state["lyricsNote"] = metadata.LyricsNote;
+            state["lyricsSource"] = metadata.LyricsSource;
+            state["lyricsVariant"] = metadata.LyricsVariant;
+            state["lyricsVariantLabel"] = metadata.LyricsVariantLabel;
+            state["totalSentences"] = metadata.TotalSentences;
+            state["autoPauseEnabled"] = metadata.AutoPauseEnabled;
+            state["pauseSeconds"] = metadata.PauseSeconds;
+            state["hotkeys"] = new
+            {
+                prev = BuildHotkeyView(new HotkeyBinding { Modifiers = prevModifiers, VirtualKey = prevKey }),
+                next = BuildHotkeyView(new HotkeyBinding { Modifiers = nextModifiers, VirtualKey = nextKey }),
+            };
+            state["hotkeysError"] = metadata.HotkeysError;
+            state["topmost"] = topmost;
+            state["bilingualEnabled"] = bilingualEnabled;
+            state["lyricsHasSecondary"] = metadata.LyricsHasSecondary;
+            state["lyricsSecondaryLabel"] = metadata.LyricsSecondaryLabel;
+            state["mtcError"] = metadata.MtcError;
+            state["appVersion"] = AppVersion;
+            _lastStateMetadata = metadata;
+            _lastStateMetadataTick = metadataTick;
+        }
         PostToWeb(state);
         return Task.CompletedTask;
     }
@@ -1395,6 +1559,8 @@ internal sealed class MainForm : Form
         Status = "none",
         CapturedAtUtc = DateTime.UtcNow,
     };
+
+    private sealed class TrackChangedException : Exception { }
 
     private static bool GetBool(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
