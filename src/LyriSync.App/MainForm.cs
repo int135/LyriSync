@@ -1130,18 +1130,27 @@ internal sealed class MainForm : Form
         var now = DateTime.UtcNow;
         if (result.Lyrics is { } document)
         {
-            if (document.Variant != "romanization") _phonetics.Annotate(document);
+            if (_lyrics is not null) document = LyricsRefresh.Choose(_lyrics, document);
+            if (!ReferenceEquals(document, _lyrics) && document.Variant != "romanization") _phonetics.Annotate(document);
             document.TrackKey = _trackKey;
             _lyrics = document;
             _lyricsCache[_trackKey] = document;
             _lyricsStatus = "ready";
             _lyricsNote = null;
             _scanAttempts = 0;
-            _engine.SetLyrics(document);
+            _engine.RefreshLyrics(document);
             PostToWeb(new { type = "lyrics", trackKey = _trackKey, lyrics = document });
             return;
         }
 
+        if (_lyrics is not null)
+        {
+            // A voluntary reload may arrive before an auxiliary track is ready.
+            // Keep the original that was already visible. No background extraction.
+            _lyricsStatus = "ready";
+            _lyricsNote = null;
+            return;
+        }
         _scanAttempts++;
         _lyricsNote = result.Error ?? "未找到逐词歌词";
         if (_scanAttempts < 3)

@@ -105,14 +105,25 @@ public static partial class QrcParser
 
             var body = timing.Groups[3].Value;
             var rawTokens = new List<(string Text, long Offset, long Duration)>();
+            var consumed = 0;
             foreach (Match tm in TimedToken.Matches(body))
             {
                 if (!long.TryParse(tm.Groups[2].Value, out var offset) ||
                     !long.TryParse(tm.Groups[3].Value, out var duration))
                     continue;
                 rawTokens.Add((tm.Groups[1].Value, offset, duration));
+                consumed = tm.Index + tm.Length;
             }
-            if (rawTokens.Count == 0) continue;
+            // The line times are authoritative even when individual words are not timed.
+            // Preserve the supplied text, without synthesizing any per-word times.
+            if (rawTokens.Count == 0)
+            {
+                var original = body.Trim();
+                if (!IsVisibleLine(original, title, artist)) continue;
+                sentences.Add(new LyricSentence { StartMs = lineStart, EndMs = lineStart + lineDuration,
+                    PlainText = original, Script = DetectScript(original), Tokens = new() });
+                continue;
+            }
 
             // Some third-party QRC writers use offsets relative to the line. Official
             // QQ Music payloads use absolute song time. Detect the relative form.
@@ -149,29 +160,33 @@ public static partial class QrcParser
                 });
             }
 
-            if (!tokens.Any(t => t.Kind == "word")) continue;
+            // A suffix after the last timing tag is visible but not a seek target.
+            var suffix = body[consumed..];
+            if (!string.IsNullOrWhiteSpace(suffix))
+                tokens.Add(new LyricToken { Index = tokens.Count, Raw = suffix, Text = suffix.Trim(),
+                    Kind = "untimed", LeadSpace = char.IsWhiteSpace(suffix[0]), IsCjk = ContainsCjk(suffix) });
 
             var lineEnd = lineDuration > 0 ? Math.Max(lineStart + lineDuration, lineStart + 1) : tokens[^1].EndMs;
             var plain = BuildPlainText(tokens);
             // QQ Music often puts a timed "Title - Artist (translation)" header at 0:00
             // (or right after a timed credit line). It is metadata, not a lyric to sing.
-            if (LooksLikeTitleHeader(plain, title, artist)) continue;
-            if (CreditRegex.IsMatch(plain) || InstrumentalRegex.IsMatch(plain)) continue;
+            if (!IsVisibleLine(plain, title, artist)) continue;
 
             var latin = tokens.Count(t => t.Kind == "word" && !t.IsCjk && LatinRegex.IsMatch(t.Text));
             var cjk = tokens.Count(t => t.Kind == "word" && t.IsCjk);
-            var script = cjk > latin ? "zh" : (latin > 0 ? "en" : "other");
+            var script = ContainsKana(plain) ? "ja" : cjk > latin ? "zh" : (latin > 0 ? "en" : DetectScript(plain));
 
             sentences.Add(new LyricSentence
             {
                 StartMs = lineStart,
-                EndMs = Math.Max(lineEnd, tokens[^1].EndMs),
+                EndMs = Math.Max(lineEnd, tokens.Max(t => t.EndMs)),
                 PlainText = plain,
                 Script = script,
                 Tokens = tokens,
             });
         }
 
+        sentences = sentences.OrderBy(s => s.StartMs).ToList();
         for (var i = 0; i < sentences.Count; i++) sentences[i].Index = i;
 
         var wordCount = sentences.Sum(s => s.Tokens.Count(t => t.Kind == "word"));
@@ -185,6 +200,14 @@ public static partial class QrcParser
             WordCount = wordCount,
         };
     }
+
+    internal static bool ContainsKana(string text) => Regex.IsMatch(text, @"[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9d]");
+    private static string DetectScript(string plain) => ContainsKana(plain) ? "ja" :
+        ContainsCjk(plain) ? "zh" : Regex.IsMatch(plain, "[A-Za-z]") ? "en" : "other";
+
+    private static bool IsVisibleLine(string text, string title, string artist) =>
+        LetterRegex.IsMatch(text) && !LooksLikeTitleHeader(text, title, artist) &&
+        !CreditRegex.IsMatch(text) && !InstrumentalRegex.IsMatch(text);
 
     private static string BuildPlainText(List<LyricToken> tokens)
     {

@@ -95,6 +95,16 @@ public sealed class PlaybackEngine
     /// Called when the playing song changes (null) and again when its lyrics become available.
     /// A new track always disarms sentence loop and any running countdown.
     /// </summary>
+    public void RefreshLyrics(LyricsDocument lyrics)
+    {
+        // A refreshed translation/annotation does not alter the loop's sentence indices.
+        if (Lyrics?.TrackKey == lyrics.TrackKey && Lyrics.Sentences.Count == lyrics.Sentences.Count &&
+            Lyrics.Sentences.Zip(lyrics.Sentences).All(p => p.First.StartMs == p.Second.StartMs &&
+                p.First.EndMs == p.Second.EndMs))
+            Lyrics = lyrics;
+        else SetLyrics(lyrics);
+    }
+
     public void SetLyrics(LyricsDocument? lyrics)
     {
         Lyrics = lyrics;

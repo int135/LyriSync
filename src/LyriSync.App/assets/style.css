@@ -2386,7 +2386,7 @@ kbd { color: var(--muted); background: #151515; }
 .now-card .timecode { width: 38px; text-align: center; }
 
 /* Current and neighboring lyric rows move as a group only on adjacent changes. */
-.lyric-reading { overflow-anchor: none; }
+.lyric-reading { overflow-anchor: none; scrollbar-width: none; }
 .lyric-reading .line-preview { min-height: 26px; }
 .lyric-reading .peek-label, .lyric-reading .secondary-label,
 #script-badge, #variant-badge { display: none !important; }
@@ -2762,4 +2762,7 @@ body.is-bilingual .lyric-reading .active-line.is-zh .word-token.has-aligned-roma
   clip-path: inset(0 calc(100% - var(--p, 0%)) 0 0);
 }
 .han-static-line { color: var(--lyric-base); white-space: nowrap; }
-.lyric-viewport.untimed-han { overflow-x: auto; scrollbar-width: thin; }
+.lyric-viewport.untimed-han { overflow-x: auto; scrollbar-width: none; }
+/* Hide only the reading pane chrome; leave scrolling and wheel previews enabled. */
+.lyric-reading::-webkit-scrollbar,
+.lyric-viewport.untimed-han::-webkit-scrollbar { display: none; }

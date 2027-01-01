@@ -522,6 +522,7 @@
     const scanning = kind === 'scanning';
     const notfound = kind === 'notfound';
     const prelude = kind === 'prelude';
+    const derived = prelude && lyrics?.variant && lyrics.variant !== 'original';
 
     const title = waiting
       ? '等待 QQ 音乐播放'
@@ -529,7 +530,7 @@
         ? '正在提取逐词歌词…'
         : notfound
           ? '没有找到这首歌的逐词歌词'
-          : '前奏';
+          : derived ? '暂无原词' : '前奏';
 
     let sub;
     if (waiting) {
@@ -538,9 +539,9 @@
       sub = '从 QQ 音乐内存中读取已解密的 QRC 逐词歌词。请确保客户端已显示歌词页或桌面歌词。';
     } else if (notfound) {
       const note = state.lyricsNote ? `${state.lyricsNote} ` : '';
-      sub = `${note}请确认 QQ 音乐中已显示这首歌的歌词；仅支持带 QRC 逐词时间轴的歌曲。稍后会自动重试。`;
+      sub = `${note}请确认 QQ 音乐中已显示这首歌的歌词；需要带行时间或逐词时间的歌词。稍后会自动重试。`;
     } else {
-      sub = '准备好，第一句马上开始。';
+      sub = derived ? '当前只有辅助歌词；等待其第一句，或重新载入原词。' : '准备好，第一句马上开始。';
     }
 
     if (emptyKind !== kind) {
@@ -550,7 +551,7 @@
     }
     setText(dom.emptyTitle, title);
     setText(dom.emptySub, sub);
-    dom.emptyRetry.classList.toggle('hidden', !(notfound && !prelude));
+    dom.emptyRetry.classList.toggle('hidden', !(notfound || derived));
     dom.activeLine.classList.add('hidden');
     dom.emptyState.classList.remove('hidden');
   }
@@ -911,7 +912,7 @@
         renderQueuedSentence(lyrics.sentences[0]);
         dom.lineCounter.textContent = `-- / ${String(lyrics.sentences.length).padStart(2, '0')}`;
         dom.scriptBadge.classList.remove('hidden');
-        dom.scriptBadge.textContent = '前奏';
+        dom.scriptBadge.textContent = (lyrics.variant && lyrics.variant !== 'original') ? (lyrics.variantLabel || '辅助歌词') : '前奏';
         dom.variantBadge.classList.add('hidden');
       } else {
         hideNextRow();
@@ -949,7 +950,8 @@
       renderQueuedSentence(nextSentence, false);
       dom.lineCounter.textContent = `${String(active + 1).padStart(2, '0')} / ${String(lyrics.sentences.length).padStart(2, '0')}`;
       dom.scriptBadge.classList.remove('hidden');
-      dom.scriptBadge.textContent = sentence.script === 'zh'
+      dom.scriptBadge.textContent = !(sentence.tokens || []).some(t => t.kind === 'word') ? '行级歌词' :
+        sentence.script === 'ja' ? '日语 · 逐词' : sentence.script === 'zh'
         ? '中文 · 逐字'
         : sentence.script === 'romanized' ? '音译 · 逐词' : '英文 · 逐词';
       if (state.lyricsVariantLabel) {
@@ -999,21 +1001,18 @@
     return words.length > 14 || String(sentence.plainText || sentence.text || '').length > 62;
   }
 
-  function suppliedUntimedHan(sentence, words) {
+  function suppliedUntimedText(sentence, words) {
     if (words.some(token => typeof token.text === 'string' && token.text.trim())) return '';
-    // Defensive only: a valid native QRC always contains a timed word.
-    // If a display payload already supplies original Han text but has no
-    // usable word tokens, show that exact text without inventing timestamps.
     return [sentence.plainText, sentence.text].find(text =>
-      typeof text === 'string' && /\p{Script=Han}/u.test(text)) || '';
+      typeof text === 'string' && text.trim()) || '';
   }
 
   function renderSentenceLine(line, sentence, { interactive = false, wordMap = null, compact = null } = {}) {
     line.replaceChildren();
     const words = (sentence.tokens || []).filter((token) => token.kind === 'word');
     const romanization = getAlignedRomanization(sentence, words);
-    const untimedHan = suppliedUntimedHan(sentence, words);
-    line.className = `active-line ${sentence.script === 'zh' ? 'is-zh' : 'is-en'}${interactive ? '' : ' queued-line'}`;
+    const untimedText = suppliedUntimedText(sentence, words);
+    line.className = `active-line ${['zh', 'ja'].includes(sentence.script) ? 'is-zh' : 'is-en'}${interactive ? '' : ' queued-line'}`;
     if (compact === null ? sentenceRequiresCompact(sentence) : compact) line.classList.add('compact');
 
     const viewport = document.createElement('div');
@@ -1022,15 +1021,15 @@
     strip.className = 'lyric-strip';
     viewport.appendChild(strip);
     line.appendChild(viewport);
-    if (untimedHan) {
+    if (untimedText) {
       viewport.classList.add('untimed-han');
       const plain = document.createElement('span');
       plain.className = 'word-row han-static-line';
-      plain.textContent = untimedHan;
-      plain.title = untimedHan;
+      plain.textContent = untimedText;
+      plain.title = untimedText;
       strip.appendChild(plain);
     }
-    for (const token of (untimedHan ? [] : (sentence.tokens || []))) {
+    for (const token of (untimedText ? [] : (sentence.tokens || []))) {
       if (token.kind === 'space') continue;
       if (token.kind === 'word') {
         const button = document.createElement(interactive ? 'button' : 'span');
@@ -1124,8 +1123,9 @@
       } else {
         const punct = document.createElement('span');
         punct.className = 'token-punct';
-        punct.textContent = token.text;
-        punct.setAttribute('aria-hidden', 'true');
+        punct.textContent = token.kind === 'untimed' ? (token.raw || token.text) : token.text;
+        if (token.kind === 'untimed') punct.style.whiteSpace = 'pre';
+        if (token.kind !== 'untimed') punct.setAttribute('aria-hidden', 'true');
         strip.appendChild(punct);
       }
     }
@@ -2299,7 +2299,7 @@
         if (token.trailSpace) main.append(document.createTextNode(' '));
       }
     } else {
-      main.textContent = suppliedUntimedHan(sentence, sentence.tokens || []) || sentence.plainText || sentence.text || '';
+      main.textContent = suppliedUntimedText(sentence, sentence.tokens || []) || sentence.plainText || sentence.text || '';
     }
     element.appendChild(main);
     if (sentence.secondaryText) {

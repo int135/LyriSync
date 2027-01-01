@@ -89,4 +89,5 @@ public sealed record LyricsCandidate(
     string Artist,
     string Album,
     string Content,
-    string Source);
+    string Source,
+    string? VariantHint = null);

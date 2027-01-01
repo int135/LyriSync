@@ -78,7 +78,8 @@ internal sealed class QrcCacheReader
                     // Some AI-generated/cold songs store empty [ti:]/[ar:] in QRC. The cache
                     // filename still carries artist/title/duration/album, so use that metadata
                     // for candidate matching and variant classification.
-                    candidates.Add(new LyricsCandidate(entry.Title, entry.Artist, entry.Album, item.Content, source));
+                    candidates.Add(new LyricsCandidate(entry.Title, entry.Artist, entry.Album, item.Content, source,
+                        entry.Kind switch { "qm" => "original", "qmroma" => "romanization", "qmts" => "translation", _ => null }));
                 }
             }
 
@@ -132,7 +133,7 @@ internal sealed class QrcCacheReader
     {
         try
         {
-            if (document.Variant != "original" || document.HasSecondary) return;
+            if (document.Variant != "original" || (document.HasSecondary && document.SecondaryKind == "translation")) return;
             var directory = FindCacheDirectory();
             if (directory is null) return;
             var entries = CollectEntries(directory, title, artist, album, durationMs, cancellationToken);
@@ -159,7 +160,7 @@ internal sealed class QrcCacheReader
     private static void AttachCompanion(
         LyricsDocument document, IReadOnlyList<CacheEntry> entries, CancellationToken cancellationToken)
     {
-        if (document.Variant != "original" || document.HasSecondary) return;
+        if (document.Variant != "original" || (document.HasSecondary && document.SecondaryKind == "translation")) return;
 
         // Prefer a real translation when QQ Music has one (English songs almost always
         // take this path). For Cantonese originals this is usually absent, and the
@@ -172,7 +173,7 @@ internal sealed class QrcCacheReader
             BilingualLyrics.Apply(document, translationCompanion) > 0)
             return;
 
-        if (!BilingualLyrics.LooksLikeHanOriginal(document)) return;
+        if (document.HasSecondary || !BilingualLyrics.LooksLikeHanOriginal(document)) return;
         var romanization = entries.Where(entry => entry.Kind == "qmroma")
             .OrderByDescending(entry => entry.Score).FirstOrDefault();
         if (romanization is null ||

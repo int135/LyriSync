@@ -61,17 +61,19 @@ public static partial class BilingualLyrics
     public static LyricsCompanion? FromRomanizationQrc(string qrcContent, LyricsDocument original)
     {
         var roma = QrcParser.ParseContent(qrcContent, "companion");
-        var lines = new List<CompanionLine>();
-        foreach (var sentence in roma.Sentences)
-        {
-            var text = sentence.PlainText.Trim();
-            if (text.Length == 0) continue;
-            lines.Add(new CompanionLine { StartMs = sentence.StartMs, Text = text });
-        }
-        if (lines.Count == 0) return null;
+        var companion = FromTimedDocument(roma, original, "romanization");
+        return companion.Lines.Count == 0 ? null : companion;
+    }
 
-        var label = LooksLikeCantonese(original, lines) ? "粤语拼音" : "罗马音";
-        return new LyricsCompanion { Kind = "romanization", Label = label, Lines = lines };
+    internal static LyricsCompanion FromTimedDocument(LyricsDocument doc, LyricsDocument original, string kind)
+    {
+        var lines = doc.Sentences.Where(s => !string.IsNullOrWhiteSpace(s.PlainText) &&
+                !TranslationCredit.IsMatch(s.PlainText))
+            .Select(s => new CompanionLine { StartMs = s.StartMs, Text = s.PlainText.Trim() }).ToList();
+        var hasJapanese = original.Sentences.Any(s => QrcParser.ContainsKana(s.PlainText));
+        var label = kind == "translation" ? "译文" : hasJapanese ? "日语罗马音" :
+            LooksLikeCantonese(original, lines) ? "粤语拼音" : "罗马音";
+        return new LyricsCompanion { Kind = kind, Label = label, Lines = lines };
     }
 
     /// <summary>Attach a companion to the sentences. Returns how many sentences received a second line.</summary>
@@ -80,32 +82,70 @@ public static partial class BilingualLyrics
         if (document.Variant != "original" || companion.Lines.Count == 0) return 0;
 
         var ordered = companion.Lines.OrderBy(line => line.StartMs).ToList();
-        var used = new bool[ordered.Count];
         var tolerance = companion.Kind == "romanization"
             ? RomanizationToleranceMs
             : TranslationToleranceMs;
         var attached = 0;
 
-        foreach (var sentence in document.Sentences)
+        var sentences = document.Sentences;
+        long shift = 0;
+        // Correct a small, consistent export offset only with strong independent evidence:
+        // same number of lines, varying intervals, a close delta on every indexed pair.
+        if (companion.Kind == "translation" && ordered.Count >= 3 && ordered.Count == sentences.Count)
         {
-            var bestIndex = -1;
-            var bestDistance = long.MaxValue;
-            for (var i = 0; i < ordered.Count; i++)
+            var deltas = ordered.Select((c, i) => c.StartMs - sentences[i].StartMs).Order().ToArray();
+            var median = deltas[deltas.Length / 2];
+            var intervals = sentences.Zip(sentences.Skip(1), (a, b) => b.StartMs - a.StartMs).ToArray();
+            if (Math.Abs(median) > tolerance && Math.Abs(median) <= 2200 &&
+                intervals.Max() - intervals.Min() >= 400 && deltas.All(d => Math.Abs(d - median) <= 100))
+                shift = median;
+        }
+        // Weighted monotone alignment: exact anchors outrank distant candidates, but an
+        // otherwise valid pair must never cross another accepted pair. The Fenwick tree
+        // stores the best prefix ending before a companion index, so memory follows the
+        // number of nearby candidates instead of allocating a full song-by-song matrix.
+        var matches = new List<(long Score, int Parent, int S, int C)> { (0, 0, -1, -1) };
+        var prefixes = new int[ordered.Count + 1];
+        int BestBefore(int count)
+        {
+            var best = 0;
+            for (var p = count; p > 0; p -= p & -p)
+                if (matches[prefixes[p]].Score > matches[best].Score) best = prefixes[p];
+            return best;
+        }
+        var lower = 0;
+        for (var i = 0; i < sentences.Count; i++)
+        {
+            var target = sentences[i].StartMs + shift;
+            while (lower < ordered.Count && ordered[lower].StartMs < target - tolerance) lower++;
+            var first = matches.Count;
+            for (var j = lower; j < ordered.Count && ordered[j].StartMs <= target + tolerance; j++)
             {
-                if (used[i]) continue;
-                var distance = Math.Abs(ordered[i].StartMs - sentence.StartMs);
-                if (distance > tolerance || distance >= bestDistance) continue;
-                bestIndex = i;
-                bestDistance = distance;
+                var remaining = tolerance - Math.Abs(ordered[j].StartMs - target);
+                var prior = BestBefore(j);
+                var weight = (tolerance + 1) * (tolerance + 1) + 3 * remaining * remaining;
+                matches.Add((matches[prior].Score + weight, prior, i, j));
             }
-            if (bestIndex < 0) continue;
-
-            used[bestIndex] = true;
-            sentence.SecondaryText = ordered[bestIndex].Text;
+            // Batch updates ensure each original row contributes at most one companion.
+            for (var k = first; k < matches.Count; k++)
+                for (var p = matches[k].C + 1; p < prefixes.Length; p += p & -p)
+                    if (matches[k].Score > matches[prefixes[p]].Score) prefixes[p] = k;
+        }
+        var shown = new bool[sentences.Count];
+        var previousKind = document.SecondaryKind;
+        for (var k = BestBefore(ordered.Count); k != 0; k = matches[k].Parent)
+        {
+            var (_, _, i, j) = matches[k];
+            if (sentences[i].PlainText.Trim().Equals(ordered[j].Text.Trim(), StringComparison.Ordinal)) continue;
+            shown[i] = true;
+            sentences[i].SecondaryText = ordered[j].Text;
             attached++;
         }
 
         if (attached == 0) return 0;
+        if (previousKind.Length > 0 && previousKind != companion.Kind)
+            for (var i = 0; i < sentences.Count; i++)
+                if (!shown[i]) sentences[i].SecondaryText = "";
         document.SecondaryKind = companion.Kind;
         document.SecondaryLabel = companion.Label;
         return attached;
